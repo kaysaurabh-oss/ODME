@@ -830,6 +830,10 @@ def _sb_render_management_confirmation(
     """User confirmation layer for rolls/adds/closes/resizes on an active campaign."""
     trade_id = str(trade.get("trade_id") or trade.get("record_id") or "campaign").strip()
     active_legs = _sb_active_leg_rows(trade)
+    # Every repeated campaign panel owns a stable, independent widget namespace.
+    # JSON tuples avoid ambiguous concatenation of IDs and action/leg components.
+    def widget_key(field, *parts):
+        return "sb_mgmt:" + json.dumps([trade_id, field, *parts], separators=(",", ":"))
     decision_lines = [_sb_campaign_decision_line(x) for x in (final_decisions or [])]
     if companion_action:
         c_action = str(companion_action.get("action") or "WATCH").upper()
@@ -860,7 +864,7 @@ def _sb_render_management_confirmation(
             "Roll / replace an active leg",
             "Close an active leg (actual execution only)",
         ]
-        action_label = st.selectbox("What did you do?", action_labels, key=f"sb_mgmt_action_{trade_id}")
+        action_label = st.selectbox("What did you do?", action_labels, key=widget_key("action"))
         action_map = {
             "Roll / replace an active leg": "ROLL",
             "Close an active leg (actual execution only)": "CLOSE",
@@ -870,15 +874,26 @@ def _sb_render_management_confirmation(
         selected_leg = None
         selected_idx = None
         if action_code in {"ROLL", "CLOSE", "RESIZE"}:
-            selected_label = st.selectbox(
+            # The displayed contract description is not an identity: two lots
+            # can have identical strike, expiry, side and size. Select by index.
+            legs_by_index = {int(x["index"]): x for x in active_legs}
+            labels = [x["label"] for x in active_legs]
+            def leg_label(index):
+                item = legs_by_index[index]
+                return (f"{item['label']} · {item['leg_id']} (leg {index + 1})"
+                        if labels.count(item['label']) > 1 else item['label'])
+            selected_idx = st.selectbox(
                 "Which active leg did you adjust?",
-                [x["label"] for x in active_legs],
-                key=f"sb_mgmt_leg_{trade_id}_{action_code}",
+                list(legs_by_index),
+                format_func=leg_label,
+                key=widget_key("leg", action_code),
             )
-            selected_leg = next(x for x in active_legs if x["label"] == selected_label)
-            selected_idx = int(selected_leg["index"])
+            selected_leg = legs_by_index[selected_idx]
 
         base_leg = selected_leg["leg"] if selected_leg else {}
+        leg_scope = (action_code, str(selected_leg['leg_id']), selected_idx) if selected_leg else (action_code,)
+        def field_key(field):
+            return widget_key(field, *leg_scope)
         suggestion = next((d for d in (final_decisions or [])
                            if str(d.get('leg_id')) == str(selected_leg.get('leg_id'))
                            and str(d.get('action') or '').upper() in {'ROLL IN','ROLL OUT'}
@@ -905,27 +920,27 @@ def _sb_render_management_confirmation(
 
             if action_code == "ROLL":
                 st.caption(f"Same-side {base_type} only. Suggested {suggested_direction or 'roll'}: {suggested_target if suggested_target is not None else 'none'}; all fields editable.")
-                strike_key = f"sb_mgmt_strike_{trade_id}_{action_code}"
+                strike_key = field_key("strike")
                 suggested_identity = (str(selected_leg['leg_id']), suggested_direction, str(suggested_target))
-                if st.session_state.get(strike_key + '_suggestion') != suggested_identity:
+                if strike_key not in st.session_state or st.session_state.get(strike_key + '_suggestion') != suggested_identity:
                     st.session_state[strike_key + '_suggestion'] = suggested_identity
                     st.session_state[strike_key] = str(suggested_target) if suggested_target is not None else strike
                 strike = st.text_input('Replacement strike (editable)', key=strike_key)
                 expiry = st.text_input(
                     "Expiry",
                     value=expiry,
-                    key=f"sb_mgmt_expiry_{trade_id}_{action_code}",
+                    key=field_key("expiry"),
                 )
                 quantity = st.text_input(
                     "Size / quantity / lots",
                     value=quantity,
-                    key=f"sb_mgmt_qty_{trade_id}_{action_code}",
+                    key=field_key("qty"),
                 )
             elif action_code == "RESIZE":
                 quantity = st.text_input(
                     "New size / quantity / lots",
                     value=quantity,
-                    key=f"sb_mgmt_qty_{trade_id}_{action_code}",
+                    key=field_key("qty"),
                 )
 
             old_quote = _sb_entry_quote(packet, base_type, base_leg.get('strike'), base_leg.get('expiry')) if action_code in {'ROLL','CLOSE'} else {}
@@ -934,17 +949,17 @@ def _sb_render_management_confirmation(
             new_entry = ''
             if action_code in {'ROLL', 'CLOSE'}:
                 st.caption('Old leg close and replacement entry quotes are indicative ODME prices, not broker fills.')
-                old_key = f'sb_mgmt_exit_premium_{trade_id}_{action_code}'
+                old_key = field_key("exit_premium")
                 old_identity = (str(selected_leg['leg_id']),str(base_leg.get('expiry')),
                                 str(old_quote.get('ask') or old_quote.get('premium') or ''))
-                if st.session_state.get(old_key + '_quote_identity') != old_identity:
+                if old_key not in st.session_state or st.session_state.get(old_key + '_quote_identity') != old_identity:
                     st.session_state[old_key + '_quote_identity'] = old_identity
                     st.session_state[old_key] = str(old_quote.get('ask') or old_quote.get('premium') or '')
                 old_exit = st.text_input('Old leg closing premium (editable)', key=old_key)
             if action_code == 'ROLL':
-                new_key = f'sb_mgmt_entry_premium_{trade_id}_{action_code}'
+                new_key = field_key("entry_premium")
                 new_identity = (str(strike), str(expiry), str(new_quote.get('bid') or new_quote.get('premium') or ''))
-                if st.session_state.get(new_key + '_quote_identity') != new_identity:
+                if new_key not in st.session_state or st.session_state.get(new_key + '_quote_identity') != new_identity:
                     st.session_state[new_key + '_quote_identity'] = new_identity
                     st.session_state[new_key] = str(new_quote.get('bid') or new_quote.get('premium') or '')
                 new_entry = st.text_input('Replacement entry premium (editable)', key=new_key)
@@ -958,15 +973,16 @@ def _sb_render_management_confirmation(
                     st.caption('Replacement passes live ODME safer-boundary and structure checks. Verify trade costs and fill before execution.')
             ref = _sb_reference_price(packet)
             actual_underlying = st.text_input('Underlying price at adjustment (editable)',
-                value=str(ref.get('price') or ''), key=f'sb_mgmt_underlying_{trade_id}_{action_code}')
+                value=str(ref.get('price') or ''), key=field_key("underlying"))
             note = st.text_input(
                 "Adjustment note (optional)",
                 value="",
-                key=f"sb_mgmt_note_{trade_id}_{action_code}",
+                key=field_key("note"),
             )
 
             submitted = st.button(
                 "I did this adjustment — update campaign",
+                key=field_key("confirm"),
                 type="primary",
                 use_container_width=True,
             )
@@ -1006,6 +1022,8 @@ def _sb_render_management_confirmation(
                     else:
                         open_trades.append(item)
                 packet["open_trades"] = open_trades
+                # A previously published receipt contains pre-adjustment exposure.
+                packet['_gpt_campaign_changed'] = True
                 st.session_state.public_superbrain_last = packet
                 st.session_state["superbrain_notice"] = (
                     f"Management adjustment recorded for {updated_trade.get('trade_id', trade_id)}. "
@@ -3427,6 +3445,7 @@ def _sb_render_anytime_entry(store: Any, instrument: str, packet: Dict[str,Any])
             if saved is None or saved.empty or 'trade_id' not in saved.columns or not saved['trade_id'].astype(str).eq(tid).any():
                 raise RuntimeError(f'Write could not be verified in persistent storage: {tid}.')
             packet['open_trades'] = [t for t in (packet.get('open_trades') or []) if str(t.get('trade_id'))!=tid]+[trade]
+            packet['_gpt_campaign_changed'] = True
             st.session_state.public_superbrain_last = packet
             st.session_state[key] = tid
             st.session_state['superbrain_notice'] = f'User-confirmed campaign {tid} recorded and verified. Management applies on the next scan.'
@@ -4353,6 +4372,9 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
         if packet.get('_scan_failed') or not packet.get('_gpt_scan_id'):
             st.caption('Ask GPT: scan again to prepare a verified handoff.')
             return
+        if packet.get('_gpt_campaign_changed'):
+            st.caption('Ask GPT: scan again; recorded campaign exposure or protection changed after this scan.')
+            return
         if not _gpt_recent(packet.get('_gpt_completed_at')):
             st.caption('Ask GPT: scan again; the five-minute handoff window has elapsed.')
             return
@@ -4559,6 +4581,8 @@ def render_public_superbrain() -> None:
                                     updated['metadata_json']=json.dumps(md,default=str,separators=(',',':'))
                                     updated['updated_at']=datetime.now(timezone.utc).isoformat()
                                     store.upsert_superbrain_trade(updated)
+                                    packet['_gpt_campaign_changed'] = True
+                                    st.session_state.public_superbrain_last = packet
                                     st.success('Protection levels recorded. Reopen/scan to apply the new lock.')
                                     st.rerun()
             decisions=_edge_manage_trade(packet,trade)
