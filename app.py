@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from typing import Any, Dict, Optional, List
 
 import pandas as pd
+import superbrain_campaign_plan as _cp
 import streamlit as st
 
 from angel_connector import AngelConnector, AngelDataError, AngelSessionError, load_angel_credentials
@@ -51,8 +52,10 @@ def _sb_rulebook_gate(store: Any) -> Dict[str, Any]:
         cells = values[0] if values else []
         state = str(cells[0] if len(cells) > 0 else '').strip().upper()
         version = str(cells[1] if len(cells) > 1 else '').strip()
-        return {'ok': version == RULEBOOK_VERSION and state == 'LOCKED',
-                'version': version, 'state': state}
+        policy_rows = store.sheet.values_get("'SUPERBRAIN_RULES'!L41:L42").get('values') or []
+        policy_ok = len(policy_rows)==2 and all(_cp.POLICY in str(r[0]) and 'GPT_TWO_TRADE_TYPES_20261204_V1' in str(r[0]) and 'GPT_ACTIVE_STRUCTURAL_THESIS_PRIORITY_20261204_V1' in str(r[0]) for r in policy_rows if r) and all(policy_rows)
+        return {'ok': bool(version == RULEBOOK_VERSION and state == 'LOCKED' and policy_ok),
+                'version': version, 'state': state, 'reason': '' if policy_ok else 'Current campaign policy markers missing; verify Sheet before proceeding.'}
     except Exception as exc:
         return {'ok': False, 'reason': 'Cannot verify current locked rulebook: ' + type(exc).__name__}
 
@@ -644,6 +647,10 @@ def _sb_record_management_adjustment(
     if action == "ROLL":
         old_type=str((legs[selected_leg_index] or {}).get("option_type") or "").upper()
         new_type=str(contract_type or old_type).upper()
+        if old_type not in ('CE','PE') or new_type!=old_type or str(legs[selected_leg_index].get('side') or '').upper()!='SELL':
+            raise ValueError('Roll recording is limited to same-side sold option legs; record other executions separately.')
+        if not _cp.positive(strike) or not _cp.positive(quantity) or not str(expiry or '').strip() or not _cp.positive(old_exit_premium) or not _cp.positive(new_entry_premium):
+            raise ValueError('Actual replacement strike, expiry, quantity, closing and opening premium are required.')
         if str(side or legs[selected_leg_index].get('side') or '').upper() != str(legs[selected_leg_index].get('side') or '').upper():
             raise ValueError('A roll must retain the same BUY/SELL direction. Record a different position as a separate campaign.')
         if old_type in {"PE","CE"} and new_type != old_type:
@@ -702,25 +709,18 @@ def _sb_record_management_adjustment(
         event['new_quote_reference'] = new_quote or {}
         event['manual_override_review'] = 'PRICE_IS_REFERENCE_NOT_BROKER_EXECUTION'
         event['from_leg'] = old_snapshot
-        # A genuine user-confirmed roll starts a new protected leg. Lock its
-        # fresh L2/L3 map explicitly; never auto-slide during passive scans.
-        old_locked=tmd.get("locked_protection")
+        # Classified campaigns keep their underlying plan unchanged through a roll.
+        # Legacy protection remains historical; never synthesize a replacement map.
         check_leg = dict(old_snapshot)
         check_leg['expiry'] = new_leg.get('expiry')
-        selection_check = _sb_roll_target_check(packet, check_leg, new_leg.get('strike'), roll_direction)
+        selection_check = _sb_roll_target_check(packet, check_leg, new_leg.get('strike'), roll_direction, trade=trade)
         event['roll_direction'] = selection_check.get('direction') or event.get('roll_direction') or ''
         event['recommendation_eligibility'] = {'eligible': selection_check.get('eligible'),
                                               'reason': selection_check.get('reason')}
-        new_lock = selection_check.get('locked_protection') if selection_check.get('eligible') else None
-        if new_lock:
-            tmd['locked_protection']=new_lock
-            event['prior_locked_protection']=old_locked
-            event['new_locked_protection']=new_lock
-        else:
-            # Fail closed: cannot pretend the rolled leg inherited verified levels.
-            tmd.pop("locked_protection",None)
-            event["prior_locked_protection"]=old_locked
-            event["new_locked_protection"]="UNAVAILABLE_REQUIRES_VERIFICATION"
+        if not _cp.read_plan(trade):
+            tmd['protection_state']='LEGACY_ROLL_RECONCILIATION_REQUIRED'
+        if not selection_check.get('eligible'):
+            tmd['manual_override_review']='EXECUTED_ROLL_NOT_RULE_APPROVED'
         tmd['active_option_entry_premium'] = new_leg.get('entry_premium')
         tmd['active_option_entry_premium_source'] = new_leg.get('entry_premium_source', 'NOT_AVAILABLE')
         event["to_leg"] = {
@@ -769,8 +769,8 @@ def _sb_record_management_adjustment(
         }
 
     elif action == "RESIZE":
-        if not str(quantity).strip():
-            raise ValueError("Enter the new size/quantity.")
+        if not _cp.positive(quantity):
+            raise ValueError("Enter the positive actual new size/quantity.")
         old = legs[selected_leg_index]
         previous_qty = old.get("quantity", old.get("qty", old.get("lots", old.get("size", ""))))
         old["quantity"] = _sb_management_value(quantity)
@@ -815,7 +815,7 @@ def _sb_record_management_adjustment(
     updated["legs_json"] = json.dumps(legs, separators=(",", ":"), default=str)
     updated["metadata_json"] = json.dumps(tmd, separators=(",", ":"), default=str)
 
-    return store.upsert_superbrain_trade(updated)
+    return _sb_save_campaign_verified(store, updated, prior=trade)
 
 
 def _sb_render_management_confirmation(
@@ -844,7 +844,7 @@ def _sb_render_management_confirmation(
             decision_lines.append(f"ADD / SELL {_sb_fmt_level(c_strike)} {c_opt} at L{c_rank}.")
         else:
             decision_lines.append(f"{c_action} {c_opt} at L{c_rank}.")
-    recommendation = " ".join(decision_lines) if decision_lines else "No strike-ladder adjustment is recommended on this scan."
+    recommendation = " ".join(decision_lines) if decision_lines else "No independently verified roll is recommended on this scan."
 
     with st.container():
         st.caption(
@@ -860,14 +860,15 @@ def _sb_render_management_confirmation(
             return
         # The existing campaign is same-direction only; separate opposite-side
         # opportunities must be confirmed as new setup-linked campaigns.
-        action_labels = [
-            "Roll / replace an active leg",
-            "Close an active leg (actual execution only)",
-        ]
+        action_labels = ['Close an active leg (actual execution only)']
+        if any(str(x['leg'].get('option_type') or '').upper() in ('CE','PE') and str(x['leg'].get('side') or '').upper()=='SELL' for x in active_legs):
+            action_labels.insert(0,'Roll / replace an active leg')
+        action_labels.append('Resize an active leg (actual execution only)')
         action_label = st.selectbox("What did you do?", action_labels, key=widget_key("action"))
         action_map = {
             "Roll / replace an active leg": "ROLL",
             "Close an active leg (actual execution only)": "CLOSE",
+            "Resize an active leg (actual execution only)": "RESIZE",
         }
         action_code = action_map[action_label]
 
@@ -965,12 +966,12 @@ def _sb_render_management_confirmation(
                 new_entry = st.text_input('Replacement entry premium (editable)', key=new_key)
                 edited_leg = dict(base_leg)
                 edited_leg['expiry'] = expiry
-                selection = _sb_roll_target_check(packet, edited_leg, strike)
+                selection = _sb_roll_target_check(packet, edited_leg, strike, trade=trade)
                 if not selection.get('eligible'):
                     st.warning('Not rule-eligible: ' + str(selection.get('reason')) +
                                ' Recording an ACTUALLY EXECUTED override is permitted for audit, not approved as a proposed trade.')
                 else:
-                    st.caption('Replacement passes live ODME safer-boundary and structure checks. Verify trade costs and fill before execution.')
+                    st.caption('Replacement passes current listed strike and structure checks; verify the full directional plan, costs and fill before execution.')
             ref = _sb_reference_price(packet)
             actual_underlying = st.text_input('Underlying price at adjustment (editable)',
                 value=str(ref.get('price') or ''), key=field_key("underlying"))
@@ -1053,8 +1054,8 @@ def _sb_current_market_line(analysis: Dict[str, Any], packet: Optional[Dict[str,
         try:
             edge = _sb_authoritative_edge_context(packet)
             if edge.get("paired") is True:
-                if half in {"—", "", "UNAVAILABLE", "UNKNOWN"}:
-                    half = "PAIRED"
+                pct=_cp.number((edge.get('raw') or {}).get('battlefield_range_position_pct'))
+                half=(f"{pct:.1f}% — {'LOWER HALF' if pct<50 else 'UPPER HALF' if pct>50 else 'MIDPOINT'}" if pct is not None and 0<=pct<=100 else 'LOCATION UNVERIFIED')
             elif edge.get("one_sided_side") in {"DEMAND", "SUPPLY"}:
                 half = f"ONE-SIDED {edge.get('one_sided_side')}"
             elif edge.get("available"):
@@ -1526,7 +1527,7 @@ def _sb_authoritative_edge_context(packet: Dict[str, Any]) -> Dict[str, Any]:
     if one_sided_side and one_sided_capable:
         context_note = (
             f"One-sided battlefield: {one_sided_side} DEFENDER retained; opposite strategic side is missing. "
-            "No synthetic opposite boundary or divider is used."
+            "No synthetic opposite boundary is used."
         )
 
     return {
@@ -1729,6 +1730,8 @@ def _sb_combined_level_ladder(packet: Dict[str, Any], analysis: Dict[str, Any]) 
         fp_hurdles = list((analysis or {}).get("hurdles") or [])
 
     for h in fp_hurdles:
+        if str(h.get('status') or '').upper() in ('RUN','BROKEN','INVALID','INACTIVE','NONE','CONSUMED','FAILED') or str(h.get('event_type') or '').upper()=='RUN_CONFIRMED' or _sb_boolish(h.get('breach_pending')) or h.get('valid') is False:
+            continue
         side = str((h or {}).get("side") or "FP").upper()
         strength = str((h or {}).get("strength") or "").strip()
         z = _sb_level_zone(
@@ -1746,7 +1749,7 @@ def _sb_combined_level_ladder(packet: Dict[str, Any], analysis: Dict[str, Any]) 
         rz = edge_ctx.get(role) or {}
         side = str(rz.get("side") or "").upper()
         distal = _sb_num(rz.get("distal"))
-        if distal is None:
+        if distal is None or str(rz.get('state') or '').upper() in ('RUN','BROKEN','INVALID','INACTIVE','NONE','CONSUMED','FAILED'):
             continue
         z = _sb_level_zone(
             role.title() + (f" {side.title()}" if side else ""),
@@ -2924,166 +2927,8 @@ def _sb_first_plan_leg(plan: Dict[str, Any]) -> Dict[str, Any]:
     return direct
 
 
-def _sb_record_selected_pending_entry(
-    store: Any,
-    packet: Dict[str, Any],
-    setup_row: Dict[str, Any],
-    evaluation: Dict[str, Any],
-    side: str,
-    contract_type: str,
-    strike: Any,
-    expiry: str,
-    quantity: Any,
-    note: str = "",
-) -> Dict[str, Any]:
-    """Create an ACTIVE campaign directly from the selected persisted PENDING_ENTRY.
-
-    The persisted setup is the authority. This intentionally does not require the
-    current scan to expose trade_plan.kind == NEW; that old bridge gate is what
-    prevented legitimate user-confirmed pending/WAIT entries from being recorded.
-    """
-    row = dict(setup_row or {})
-    rid = str(row.get("record_id", "") or "").strip()
-    instrument = str(row.get("instrument") or packet.get("instrument") or "").upper().strip()
-    if not rid:
-        raise ValueError("Selected setup has no record_id.")
-    if not instrument:
-        raise ValueError("Selected setup has no instrument.")
-
-    # Never create a duplicate active campaign for the same setup, even if the
-    # browser packet is stale after a previous successful write.
-    try:
-        existing = store.list_superbrain_trades(instrument=instrument, open_only=True)
-    except Exception:
-        existing = pd.DataFrame()
-    if existing is not None and not existing.empty:
-        for old in existing.to_dict("records"):
-            omd = _sb_json(old.get("metadata_json", ""))
-            parent = str(
-                omd.get("parent_setup_id") or omd.get("origin_setup_record_id")
-                or omd.get("setup_record_id") or ""
-            ).strip()
-            if parent == rid:
-                return old
-
-    side_u = str(side or "").upper().strip()
-    ctype = str(contract_type or "").upper().strip()
-    if not side_u:
-        raise ValueError("Select whether the executed leg was BUY or SELL.")
-    if not ctype:
-        raise ValueError("Select the executed contract type.")
-    if ctype in {"CE", "PE"} and not str(strike or "").strip():
-        raise ValueError("Enter the option strike you actually executed.")
-
-    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-    trade_id = f"SB-{uuid.uuid4().hex[:12].upper()}"
-    md = _sb_setup_md(row)
-    setup_name = str(md.get("setup_name") or row.get("strategy_type") or "Campaign").strip()
-    setup_direction = str(md.get("direction") or row.get("direction") or "").strip()
-    readiness = str((evaluation or {}).get("status") or "PENDING").upper().strip()
-    is_manual_override = readiness != "ENTRY READY"
-
-    leg = {
-        "leg_id": f"{trade_id}-E1",
-        "status": "ACTIVE",
-        "opened_at": now,
-        "source": "USER_CONFIRMED_ENTRY",
-        "side": side_u,
-        "option_type": ctype,
-        "strike": _sb_management_value(strike),
-        "expiry": str(expiry or "").strip(),
-        "quantity": _sb_management_value(quantity),
-    }
-
-    management_family = (
-        "FP_BREAK_OPTION_CAMPAIGN_MANAGEMENT"
-        if setup_name.upper() in {"SHORT_CE_AFTER_DEMAND_BREAK", "SHORT_PE_AFTER_SUPPLY_BREAK"}
-        else "PRIMARY_CAMPAIGN_MANAGEMENT"
-    )
-    tmd = dict(md)
-    tmd.update({
-        "memory_schema": "SB_TRADE_USER_CONFIRMED_2",
-        "parent_setup_id": rid,
-        "origin_setup_record_id": rid,
-        "setup_record_id": rid,
-        "origin_setup_name": setup_name,
-        "origin_setup_direction": setup_direction,
-        "origin_setup_odme_requirement": md.get("odme_requirement", ""),
-        "entry_recorded_at": now,
-        "entry_recorded_by_user": True,
-        "entry_readiness_at_recording": readiness,
-        "manual_entry_override": bool(is_manual_override),
-        "manual_entry_note": str(note or "").strip(),
-        "management_family": management_family,
-        "management_revision": 0,
-        "current_exposure_source": "USER_CONFIRMED_ENTRY",
-    })
-
-    # Entry-time structural protections are immutable campaign references. Never
-    # silently slide them outward as ODME/FP levels change later.
-    lm = _sb_combined_level_ladder(packet, packet.get("analysis") or {})
-    opt = ctype
-    ladder = (lm.get("below") if opt == "PE" else lm.get("above")) or []
-    if opt in {'CE','PE'} and lm.get('level_rank_reliable') and packet.get('odme_live') and _edge_live_ok(packet):
-        protection=_sb_lock_actual_protection(ladder,opt,strike,now,
-                      _sb_authoritative_edge_context(packet).get('exec_tf'))
-        if protection:tmd['locked_protection']=protection
-    tmd["manual_aurora_at_entry"] = str(st.session_state.get(f"manual_aurora_{rid}") or "NOT_CHECKED")
-    analysis = packet.get("analysis", {}) or {}
-    memory = packet.get("memory", {}) or {}
-    trade = {
-        "instrument": instrument,
-        "trade_id": trade_id,
-        "status": "ACTIVE",
-        "strategy_type": row.get("strategy_type") or setup_name,
-        "direction": row.get("direction") or setup_direction,
-        "created_at": now,
-        "updated_at": now,
-        "closed_at": "",
-        "scan_id": memory.get("scan_id") or analysis.get("scan_id") or row.get("scan_id", ""),
-        "previous_scan_id": memory.get("previous_scan_id") or row.get("previous_scan_id", ""),
-        "mode": packet.get("mode") or row.get("mode") or "USER_CONFIRMED",
-        "action": "TRADE_TAKEN",
-        "thesis": row.get("thesis") or setup_name,
-        "entry_reference": row.get("entry_reference", ""),
-        "target": row.get("target", ""),
-        "invalidation": row.get("invalidation", ""),
-        "expected_eta": row.get("expected_eta", ""),
-        "risk": row.get("risk", ""),
-        "reward": row.get("reward", ""),
-        "rr": row.get("rr", ""),
-        "legs_json": json.dumps([leg], separators=(",", ":"), default=str),
-        "market_state_json": json.dumps({
-            "price": analysis.get("price"),
-            "macro": analysis.get("macro"),
-            "exec_of": analysis.get("exec_of"),
-            "battlefield_half": analysis.get("battlefield_half"),
-            "recorded_from_scan": memory.get("scan_id") or analysis.get("scan_id") or "",
-        }, separators=(",", ":"), default=str),
-        "previous_state_json": "",
-        "metadata_json": json.dumps(tmd, separators=(",", ":"), default=str),
-        "close_reason": "",
-    }
-    saved = store.upsert_superbrain_trade(trade)
-
-    # Newer stores may expose a setup-upsert API. Mark the setup entered when
-    # available, but never make campaign recording depend on that optional API.
-    setup_upsert = getattr(store, "upsert_superbrain_setup", None)
-    if callable(setup_upsert):
-        try:
-            updated_setup = dict(row)
-            updated_setup["status"] = "ENTERED"
-            updated_setup["trade_id"] = str(saved.get("trade_id") or trade_id)
-            updated_setup["updated_at"] = now
-            smd = _sb_setup_md(updated_setup)
-            smd["entered_at"] = now
-            smd["entered_trade_id"] = str(saved.get("trade_id") or trade_id)
-            updated_setup["metadata_json"] = json.dumps(smd, separators=(",", ":"), default=str)
-            setup_upsert(updated_setup)
-        except Exception:
-            pass
-
-    return saved
+def _sb_record_selected_pending_entry(*args, **kwargs):
+    raise ValueError('Use the current executed campaign form: trade type, exact SL, target and confirmed actual execution are required.')
 
 
 def _sb_entry_quote(packet: Dict[str, Any], contract_type: str, strike: Any, expiry: str) -> Dict[str, Any]:
@@ -3125,6 +2970,10 @@ def _sb_entry_quote(packet: Dict[str, Any], contract_type: str, strike: Any, exp
             if col in matched.columns and _sb_num(row[col]) is not None), None)
         if value is not None and value > 0:
             out[side] = float(value)
+    for greek in ('delta','gamma','theta','vega','iv'):
+        key=f'{contract_type.lower()}_{greek}'
+        value=_sb_num(row.get(key)) if key in matched.columns else None
+        if value is not None: out[greek]=float(value)
     if out.get('bid') is not None and out.get('ask') is not None and out['ask'] < out['bid']:
         out.pop('bid', None); out.pop('ask', None)
     return out
@@ -3140,39 +2989,40 @@ def _sb_reference_price(packet: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _sb_roll_target_check(packet: Dict[str, Any], leg: Dict[str, Any], target: Any,
-                          roll_direction: str = '') -> Dict[str, Any]:
-    """Validate same-side listed roll and independent ODME safer boundary.
-
-    Do not turn a manual historical execution into an approved recommendation.
+                          roll_direction: str = '', trade: Optional[Dict[str, Any]]=None) -> Dict[str, Any]:
+    """Check current sold-side rank and real protection, not the retired safer-strike veto.
+    A new quote/rank cannot resurrect a triggered or unverified underlying plan.
     """
-    opt = str(leg.get('option_type') or '').upper()
-    old = _sb_num(leg.get('strike'))
-    new = _sb_num(target)
-    expiry = str(leg.get('expiry') or '').strip().upper().replace(' ', '')
-    selected_expiry = str((packet.get('mapping') or {}).get('selected_expiry') or '').strip().upper().replace(' ', '')
-    if opt not in {'CE','PE'} or old is None or new is None:
-        return {'eligible': False, 'reason': 'Missing option side or strike.'}
-    if not _edge_live_ok(packet) or not packet.get('odme_live') or not selected_expiry or expiry != selected_expiry:
-        return {'eligible': False, 'reason': 'Current EDGE/ODME or identical live expiry is unavailable.'}
-    if new not in _sb_live_option_strikes(packet):
-        return {'eligible': False, 'reason': 'Selected replacement strike is not on the current listed chain.'}
-    if new == old:
-        return {'eligible': False, 'reason': 'Replacement strike equals existing strike.'}
-    observed = 'OUT' if (new < old if opt == 'PE' else new > old) else 'IN'
-    if roll_direction and observed != roll_direction.upper():
-        return {'eligible': False, 'reason': f'Edited strike describes ROLL {observed}, not the proposed ROLL {roll_direction}.'}
-    odme = _sb_odme_data(packet)
-    safer = _sb_num(_sb_first(odme, 'safer_sell_pe', 'safe_pe') if opt == 'PE'
-                    else _sb_first(odme, 'safer_sell_ce', 'safe_ce'))
-    if safer is None or (new > safer if opt == 'PE' else new < safer):
-        return {'eligible': False, 'reason': 'Edited strike is closer to spot than the ODME safer-strike boundary.'}
-    lock = _sb_auto_entry_protection(packet, opt, new, datetime.now(timezone.utc).isoformat(), expiry)
-    if not lock:
-        return {'eligible': False, 'reason': 'No fresh verified structural protection can be locked for replacement.'}
-    if not _sb_entry_quote(packet, opt, new, expiry):
-        return {'eligible': False, 'reason': 'Replacement contract has no exact current ODME premium.'}
-    return {'eligible': True, 'direction': observed, 'reason': 'Listed same-side contract, ODME safer boundary and new structural protection verified.',
-            'locked_protection': lock}
+    fail=lambda reason:{'eligible':False,'reason':reason}
+    opt=str(leg.get('option_type') or '').upper(); old=_cp.positive(leg.get('strike')); new=_cp.positive(target)
+    expiry=str(leg.get('expiry') or '').strip().upper().replace(' ','')
+    if opt not in ('PE','CE') or str(leg.get('side') or '').upper()!='SELL' or old is None or new is None or new==old:return fail('Not a different same-side sold option strike.')
+    if not _edge_live_ok(packet) or not packet.get('odme_live'):return fail('Current EDGE/ODME unavailable.')
+    if not _sb_entry_quote(packet,opt,new,expiry):return fail('Exact listed matching-expiry replacement quote unavailable.')
+    plan=_cp.read_plan(trade or {})
+    if not plan:return fail('Reconcile exact underlying campaign SL and target first.')
+    check=_sb_plan_decision(packet,trade)
+    if check['action']!='HOLD':return fail('Underlying plan requires risk/target review; do not roll to evade invalidation.')
+    observed='OUT' if (new<old if opt=='PE' else new>old) else 'IN'
+    if roll_direction and observed!=roll_direction.upper():return fail('Replacement does not match requested roll direction.')
+    # Manual Renko is a current input; historical entry Renko is not a live vote.
+    aur=str(packet.get('_sb_live_manual_renko') or '').upper()
+    required='BUY' if opt=='PE' else 'SELL'
+    if aur!=required:return fail('Current same-direction manual Renko is required for replacement rank validation.')
+    assessed=_sb_odme_assessment(packet)
+    if _edge_adverse_expansion(assessed,opt):return fail('Current adverse expansion requires independent exit/roll review in Ask GPT; no automatic replacement.')
+    lm=_sb_combined_level_ladder(packet,packet.get('analysis') or {})
+    ladder=(lm.get('below') if opt=='PE' else lm.get('above')) or []
+    from superbrain_edge_policy import rank_for_aurora
+    rank=rank_for_aurora(opt,(_sb_authoritative_edge_context(packet).get('row') or {}).get('exec_of'),assessed.get('direction'),'BULLISH' if aur=='BUY' else 'BEARISH')
+    if not lm.get('level_rank_reliable') or not rank or len(ladder)<rank:return fail('Current applicable protection rank unavailable.')
+    boundary=_cp.positive(ladder[rank-1].get('far'))
+    if boundary is None or not (new<boundary if opt=='PE' else new>boundary):return fail('Replacement not strictly beyond current applicable rank.')
+    if not _sb_genuine_intervening_barrier(ladder,new,opt):return fail('No independent genuine intervening structure.')
+    if observed=='IN':
+        a=_sb_entry_quote(packet,opt,old,expiry).get('ask'); b=_sb_entry_quote(packet,opt,new,expiry).get('bid')
+        if not a or not b or b<=a:return fail('No verified positive incremental executable gross credit.')
+    return {'eligible':True,'direction':observed,'reason':'Listed same-side quote, current rank and independent intervening structure verified; confirm costs and thesis.','rank':rank}
 
 
 def _sb_roll_in_opportunity(packet: Dict[str, Any], leg: Dict[str, Any], trade: Dict[str, Any],
@@ -3203,7 +3053,7 @@ def _sb_roll_in_opportunity(packet: Dict[str, Any], leg: Dict[str, Any], trade: 
     for strike in candidates:
         if not (strike > old if opt == 'PE' else strike < old):
             continue
-        check = _sb_roll_target_check(packet, leg, strike, 'IN')
+        check = _sb_roll_target_check(packet, leg, strike, 'IN', trade=trade)
         if not check.get('eligible'):
             continue
         new_quote = _sb_entry_quote(packet, opt, strike, expiry)
@@ -3212,246 +3062,456 @@ def _sb_roll_in_opportunity(packet: Dict[str, Any], leg: Dict[str, Any], trade: 
         if new_bid is None or old_ask is None or new_bid <= old_ask:
             continue
         return {'action': 'ROLL IN', 'target': strike, 'reason':
-            'Favorable underlying progress, supportive EDGE OF, verified closer ODME-safe strike and positive quoted bid/ask credit. '
+            'Favorable underlying progress, supportive EDGE OF, verified closer rank-protected strike and positive quoted bid/ask credit. '
             'Check transaction costs and actual fills before executing; this is not guaranteed net profit.',
             'quoted_gross_credit': round(new_bid - old_ask, 8),
             'requires_cost_verification': True, 'target_check': check}
     return {}
 
 
-def _sb_auto_entry_protection(packet: Dict[str, Any], contract_type: str,
-                              strike: Any, now: str, expiry: str = '') -> Optional[Dict[str, Any]]:
-    selected = str((packet.get('mapping') or {}).get('selected_expiry') or '').strip().upper().replace(' ', '')
-    if not selected or selected != str(expiry or '').strip().upper().replace(' ', ''):
-        return None
-    if contract_type not in {'CE', 'PE'} or not _edge_live_ok(packet) or not packet.get('odme_live'):
-        return None
-    value = _sb_num(str(strike).replace(',', ''))
-    odme = _sb_odme_data(packet)
-    safer = _sb_num(_sb_first(odme,'safer_sell_pe','safe_pe') if contract_type == 'PE'
-                    else _sb_first(odme,'safer_sell_ce','safe_ce'))
-    if value is None or safer is None or value not in _sb_live_option_strikes(packet):
-        return None
-    if (value > safer if contract_type == 'PE' else value < safer):
-        return None
-    lm = _sb_combined_level_ladder(packet, packet.get('analysis') or {})
-    if not lm.get('level_rank_reliable'):
-        return None
-    ladder = (lm.get('below') if contract_type == 'PE' else lm.get('above')) or []
-    return _sb_lock_actual_protection(ladder, contract_type, strike, now,
-                                      _sb_authoritative_edge_context(packet).get('exec_tf'))
+def _sb_auto_entry_protection(*args, **kwargs):
+    """Retired for new campaign writes. Rank geometry is transient entry evidence."""
+    return None
+
+
+def _sb_save_campaign_verified(store, trade, prior=None):
+    """Use existing single-row write; refuse stale revisions/oversize records and verify readback."""
+    if type(store).__name__=='LocalStore':raise RuntimeError('Persistent Google Sheet storage is required.')
+    tid=str(trade.get('trade_id') or ''); instrument=str(trade.get('instrument') or '')
+    if not tid or not instrument:raise ValueError('Missing campaign identity.')
+    for field in ('metadata_json','legs_json','market_state_json','previous_state_json'):
+        if len(str(trade.get(field) or ''))>20000:raise ValueError(f'{field} would exceed the store safe cell limit; reconcile/archive explicitly before writing.')
+    if prior:
+        df=store.list_superbrain_trades(instrument=instrument,open_only=False)
+        rows=df[df['trade_id'].astype(str)==tid].to_dict('records')
+        if len(rows)!=1:raise RuntimeError('Campaign identity is missing or ambiguous; rescan.')
+        live=rows[0]
+        for field in ('status','updated_at','metadata_json','legs_json','target','invalidation'):
+            if str(live.get(field) or '')!=str(prior.get(field) or ''):raise RuntimeError('Campaign changed since the scan; rescan before updating.')
+    result=store.upsert_superbrain_trade(trade)
+    df=store.list_superbrain_trades(instrument=instrument,open_only=False)
+    rows=df[df['trade_id'].astype(str)==tid].to_dict('records')
+    if len(rows)!=1:raise RuntimeError('Campaign write/readback could not be verified; inspect the Sheet before retrying.')
+    saved=rows[0]
+    for field in ('metadata_json','legs_json'):
+        if json.loads(str(saved.get(field) or 'null'))!=json.loads(str(trade.get(field) or 'null')):
+            raise RuntimeError('Saved campaign payload differs from requested payload; inspect Sheet, do not blindly retry.')
+    for field in ('target','invalidation'):
+        if _cp.number(saved.get(field))!=_cp.number(trade.get(field)):raise RuntimeError('Saved numeric levels do not match.')
+    if str(saved.get('status')).upper()!=str(trade.get('status')).upper():raise RuntimeError('Saved campaign status does not match.')
+    if _cp.read_plan(trade) and _cp.read_plan(saved)!=_cp.read_plan(trade):raise RuntimeError('Alert plan readback failed.')
+    return saved
+
+
+def _sb_valid_fp_zones(packet):
+    ctx=_sb_authoritative_edge_context(packet)
+    out=[]; seen=set()
+    for z in ctx.get('hurdles') or []:
+        if not isinstance(z,dict) or str(z.get('status') or '').upper() in ('RUN','BROKEN','INVALID','INACTIVE','NONE','CONSUMED','FAILED'):continue
+        if str(z.get('event_type') or '').upper()=='RUN_CONFIRMED' or z.get('valid') is False or _sb_boolish(z.get('breach_pending')):continue
+        try:f=_cp.fp_identity(z,ctx.get('exec_tf'))
+        except ValueError:continue
+        key=tuple(f.values())
+        if key not in seen:out.append(f);seen.add(key)
+    return out
+
+
+def _sb_fp_fields(packet, label, prefix, side, default=None):
+    options=[x for x in _sb_valid_fp_zones(packet) if x['side']==side]
+    if default:
+        try:
+            default=_cp.fp_identity(default)
+            if default not in options:options.insert(0,default)
+        except ValueError:default=None
+    items=['Manual exact FP details']+options
+    chosen=st.selectbox(label,items,index=(items.index(default) if default in items else 0),
+        format_func=lambda z:z if isinstance(z,str) else f"{z['side']} {z['low']:g}–{z['high']:g} · {z['tf']:g}m · {z['zone_id']}",key=prefix+':select')
+    if isinstance(chosen,dict):return chosen
+    st.caption('Use exact FP details verified on the relevant EDGE chart or recorded event. No inferred role reversal.')
+    return {'zone_id':st.text_input('Exact FP zone ID',key=prefix+':id'), 'side':side,
+            'tf':st.text_input('FP timeframe in minutes',key=prefix+':tf'),
+            'low':st.text_input('FP lower boundary',key=prefix+':low'),
+            'high':st.text_input('FP upper boundary',key=prefix+':high')}
+
+
+def _sb_plan_fields(packet,direct,prefix,old=None):
+    kind=old['trade_type'] if old else st.selectbox('Trade type',['SELECT','STRUCTURAL','TACTICAL'],key=prefix+':type')
+    if old:st.caption(f"Trade type locked: {kind} {direct}")
+    result={'kind':kind}
+    if kind=='STRUCTURAL':
+        f=_sb_fp_fields(packet,'Protective FP (structural SL)',prefix+':fp','DEMAND' if direct=='LONG' else 'SUPPLY',(old or {}).get('protective_fp'))
+        t=_sb_fp_fields(packet,'Opposing execution-TF FP target',prefix+':tgtfp','SUPPLY' if direct=='LONG' else 'DEMAND',(old or {}).get('target_fp'))
+        sl=f.get('low' if direct=='LONG' else 'high');target=t.get('low' if direct=='LONG' else 'high')
+        st.caption(f'Underlying SL: {sl or "required"} · Target: {target or "required"}')
+        result.update(sl=sl,target=target,protective_fp=f,target_fp=t,
+            event_source=st.text_input('Verified FP event / structural continuation evidence (source, time, correct event half)',value=str((old or {}).get('event_source') or ''),key=prefix+':event'),
+            target_source=st.text_input('Target source / why this nearest execution-TF FP',value=str((old or {}).get('target_source') or ''),key=prefix+':targetreason'))
+    elif kind=='TACTICAL':
+        result.update(sl=st.text_input('Confirmed underlying Renko SL',value=str((old or {}).get('sl') or ''),key=prefix+':sl'),
+            target=st.text_input('Confirmed underlying target',value=str((old or {}).get('target') or ''),key=prefix+':target'),
+            target_source=st.text_input('Next meaningful verified target reference / reason',value=str((old or {}).get('target_source') or ''),key=prefix+':targetreason'),
+            renko_state=st.selectbox('Manual Renko at entry / confirmed trail',['CHECK','BUY','SELL'],index=0,key=prefix+':renko'))
+    else:result.update(sl='',target='')
+    return result
+
+
+def _sb_plan_alert_history(store,packet):
+    """Durable alerts latch previously reached levels; read only once per current scan."""
+    if '_sb_plan_alert_keys' not in packet:
+        try:
+            ws=store.sheet.worksheet('SB_L2_ALERT_LOG')
+            keys=ws.col_values(1)
+            if not keys or keys[0]!='alert_key':raise ValueError('Alert log schema mismatch')
+            packet['_sb_plan_alert_keys']=[k for k in keys[1:] if str(k).startswith('CAMPAIGN_PLAN_V1|')]
+        except Exception:packet['_sb_plan_alert_keys']=None
+    return packet.get('_sb_plan_alert_keys')
+
+
+def _sb_plan_logged(packet,trade,plan,kind):
+    keys=packet.get('_sb_plan_alert_keys')
+    if keys is None:return False
+    level='target' if kind=='TARGET_REACHED' else 'sl'
+    # Javascript numbers are not always textually identical to Python floats;
+    # compare each component numerically, including lock time.
+    for key in keys:
+        bits=str(key).split('|')
+        if len(bits)!=6 or bits[:3]!=['CAMPAIGN_PLAN_V1',str(trade.get('trade_id') or trade.get('record_id')),kind]:continue
+        if _cp.number(bits[3])==_cp.number(plan[level+'_revision']) and _cp.number(bits[4])==plan[level] and _cp.number(bits[5])==_cp.ms(plan[level+'_locked_at']):return True
+    return False
+
+
+def _sb_plan_decision(packet,trade):
+    q=_cp.read_plan(trade)
+    if not q:return {'action':'REVIEW','reason':'No valid confirmed trade type / SL / target. Reconcile before classified management.'}
+    ctx=_sb_authoritative_edge_context(packet)
+    row=ctx.get('row') or {}
+    live=_edge_live_ok(packet)
+    bar_ms=_cp.ms(row.get('bar_time')); tf=_cp.positive(row.get('tf')); now=_cp.ms(_cp.now_iso())
+    if not live or not bar_ms or not tf or not 0<=now-bar_ms<=tf*60000+90000:return {'action':'REVIEW','reason':'PAUSED — no fresh verified EDGE close for the expected timeframe.'}
+    if any(_sb_plan_logged(packet,trade,q,k) for k in ('TACTICAL_SL_TRIGGERED','STRUCTURAL_SL_CONFIRMED')):
+        return {'action':'EXIT','reason':'A locked underlying SL alert already triggered for this revision. Confirm actual closure; recovery does not cancel the trigger.'}
+    tape=packet.get('_confirmed_edge_tape') or packet.get('_sb_bias_tape') or []
+    zones=list(ctx.get('hurdles') or [])
+    for prefix,side in (('fp_d_','DEMAND'),('fp_s_','SUPPLY'),('fp_','')):
+        if row.get(prefix+'zone_id'):
+            zones.append(dict(zone_id=row.get(prefix+'zone_id'),side=side or row.get(prefix+'side'),tf=tf,
+                low=row.get(prefix+'low'),high=row.get(prefix+'high'),status=row.get(prefix+'status'),
+                event_type=row.get(prefix+'event_type'),event_time=row.get(prefix+'event_time'),
+                context=row.get(prefix+'context_state'),breach_pending=row.get(prefix+'breach_pending')))
+    result=_cp.evaluate_plan(q,row,zones,tape,live=live)
+    if result['action']=='HOLD' and _sb_plan_logged(packet,trade,q,'TARGET_REACHED'):
+        result={'action':'REVIEW','reason':'Locked target was reached earlier. Assess actual continuation or profit booking; no automatic extension.'}
+    if result['action']=='HOLD' and packet.get('_sb_plan_alert_keys') is None:
+        result={'action':'REVIEW','reason':'Current close inside locked plan, but prior SL/target alert history is unverified; review before further exposure.'}
+    return result
+
+
+def _edge_manage_trade(packet,trade):
+    q=_cp.read_plan(trade); md=_sb_json(trade.get('metadata_json'))
+    if not q:
+        if md.get('campaign_plan') or str(md.get('protection_state') or '')=='LEGACY_ROLL_RECONCILIATION_REQUIRED':
+            return [{'action':'REVIEW','reason':'Incomplete or inconsistent campaign plan; reconcile exact actual SL and target. No fallback rank exit.'}]
+        old=_edge_manage_legacy_trade(packet,trade)
+        return old or [{'action':'REVIEW','reason':'Legacy unclassified exposure — reconcile actual SL/target. Existing recorded historical protection is not changed.'}]
+    base=_sb_plan_decision(packet,trade)
+    legs=_sb_active_leg_rows(trade); out=[]
+    for item in legs or [{'leg':{},'leg_id':''}]:
+        leg=item['leg']; opt=str(leg.get('option_type') or '').upper();side=str(leg.get('side') or '').upper()
+        dec=dict(base,option_type=opt,strike=_sb_num(leg.get('strike')),leg_id=item['leg_id'],trade_type=q['trade_type'],
+                 underlying_sl=q['sl'],underlying_target=q['target'])
+        # An earlier hard exit is never rescued by a roll. Sold option adverse expansion is independent.
+        if dec['action'] not in ('EXIT','EXIT REVIEW') and not base['reason'].startswith('PAUSED') and opt in ('CE','PE') and side=='SELL':
+            matching=str(leg.get('expiry') or '').upper().replace(' ','')==str((packet.get('mapping') or {}).get('selected_expiry') or '').upper().replace(' ','') and bool(leg.get('expiry'))
+            if not packet.get('odme_live') or not matching:
+                dec.update(action='REVIEW',reason=base['reason']+' Fresh matching ODME unavailable; recheck sold-option risk.')
+            elif _edge_adverse_expansion(_sb_odme_assessment(packet),opt):
+                dec.update(action='EXIT REVIEW',reason='Fresh adverse ODME HIGH/ELEVATED expansion — urgent close/independent outward roll review. Underlying stop remains controlling; no automatic replacement.')
+            elif dec['action']=='HOLD':
+                candidate=_sb_roll_in_opportunity(packet,leg,trade,(_sb_authoritative_edge_context(packet).get('row') or {}).get('exec_of'),{})
+                if candidate:dec.update(candidate)
+        out.append(dec)
+    return out
+
+
+def _sb_render_campaign_plan(store,packet,trade):
+    q=_cp.read_plan(trade); tid=str(trade.get('trade_id') or trade.get('record_id'))
+    _sb_plan_alert_history(store,packet)
+    if q:st.caption(f"{q['trade_type']} {q['direction']} · underlying SL {q['sl']:g} · target {q['target']:g} · revisions {q['sl_revision']}/{q['target_revision']} · confirmed-close alerts")
+    else:st.warning('SL/target alerts not ready — reconcile this existing campaign. Historical rank protection retained, not replaced automatically.')
+    with st.expander('Confirm / revise underlying SL and target',expanded=False):
+        direct=_cp.direction(trade.get('direction'))
+        if not direct:st.error('Campaign direction is unverified. Reconcile actual exposure in the Sheet first.');return
+        st.caption('Structural trail requires meaningful continuation FP. Tactical trail requires a tighter current manual Renko SL. No widening, automatic extension or reset on unchanged levels.')
+        values=_sb_plan_fields(packet,direct,'campaign_plan:'+tid,old=q)
+        confirm=st.checkbox('I confirm these exact levels and the verified underlying evidence',key='campaign_plan_confirm:'+tid)
+        if st.button('Save confirmed SL / target',key='campaign_plan_save:'+tid,type='primary',disabled=not confirm):
+            try:
+                if q and not _edge_live_ok(packet):raise ValueError('Fresh live EDGE is required to revise a running plan.')
+                if q and _sb_plan_decision(packet,trade)['action'] in ('EXIT','EXIT REVIEW'):raise ValueError('Risk exit/review takes precedence; do not revise levels to evade invalidation.')
+                kind=values.pop('kind');sl=values.pop('sl');target=values.pop('target')
+                if q and kind=='TACTICAL' and _cp.positive(sl)!=q['sl'] and values.get('renko_state')!=('BUY' if direct=='LONG' else 'SELL'):
+                    raise ValueError('Confirm same-direction current manual Renko for a tactical trail.')
+                px=_sb_reference_price(packet).get('price') if q and _edge_live_ok(packet) else None
+                new=_cp.build_plan(kind,direct,sl,target,old=q,price=px,confirmed=confirm,allow_reconcile=True,**values)
+                if q and new['sl']==q['sl'] and new['target']==q['target']:raise ValueError('No confirmed level change; alert revisions stay unchanged.')
+                if q and new['target']!=q['target'] and (_sb_plan_logged(packet,trade,q,'TARGET_REACHED') or (px is not None and (px>=q['target'] if direct=='LONG' else px<=q['target']))) and new['sl']==q['sl']:
+                    raise ValueError('Target arrival requires confirmed tighter continuation protection before extending the target.')
+                if q and kind=='STRUCTURAL':
+                    if new['sl']!=q['sl']:
+                        f=new['protective_fp']
+                        if f not in _sb_valid_fp_zones(packet) or px is None or not (px>f['high'] if direct=='LONG' else px<f['low']):
+                            raise ValueError('Structural trailing requires a current exact continuation FP with actual price departure. Verify the journey in Ask GPT first.')
+                    if new['target']!=q['target'] and new.get('target_fp')!=_sb_nearest_target(packet,direct):
+                        raise ValueError('Revised structural target must be the nearest verified opposing execution-TF FP.')
+                md=_sb_json(trade.get('metadata_json')); hist=md.get('campaign_plan_history') or []
+                if not isinstance(hist,list):raise ValueError('Existing campaign plan history is malformed.')
+                if q:hist=hist+[q]
+                md.update(campaign_plan=new,campaign_plan_history=hist,policy_revision=_cp.POLICY)
+                updated=dict(trade,direction=direct,target=new['target'],invalidation=new['sl'],metadata_json=json.dumps(md,separators=(',',':'),default=str))
+                saved=_sb_save_campaign_verified(store,updated,prior=trade)
+                packet['open_trades']=[saved if str(t.get('trade_id'))==str(saved.get('trade_id')) else t for t in packet.get('open_trades') or []]
+                packet['_gpt_campaign_changed']=True;st.session_state.public_superbrain_last=packet
+                st.session_state['superbrain_notice']='Campaign levels saved and read back. Scan again for fresh management.';st.rerun()
+            except Exception as exc:st.error(f'Campaign level update not confirmed: {exc}')
+
+
+def _sb_genuine_intervening_barrier(ladder,strike,opt):
+    # A group composed exclusively of ODME walls/POC/safer strikes is not independent structural protection.
+    return any(set(g.get('sources') or []) & {'FP','DEFENDER','CHALLENGER'} and _cp.positive(g.get('far')) is not None
+               and (strike<float(g['far']) if opt=='PE' else strike>float(g['far'])) for g in ladder)
+
+
+def _sb_event_half(packet,event_ms,tf):
+    ctx=_sb_authoritative_edge_context(packet);row=ctx.get('row') or {};raw=ctx.get('raw') or {}
+    at=_cp.ms(event_ms);t=_cp.positive(tf)
+    if not at or not t:return None
+    if at==_cp.ms(row.get('bar_time')) and t==_cp.number(row.get('tf')) and ctx.get('paired') is True:
+        val=_cp.number(raw.get('battlefield_range_position_pct'))
+        return val if val is not None and 0<=val<=100 else None
+    for bar in packet.get('_sb_bias_tape') or []:
+        if _cp.ms(bar.get('bar_ms'))==at and _cp.number(bar.get('tf'))==t and not bar.get('synthetic'):
+            # A real paired observation has both strategic sides and a Pine-exported percentage.
+            if {str(bar.get('defender_side') or '').upper(),str(bar.get('challenger_side') or '').upper()}!={'DEMAND','SUPPLY'}:continue
+            val=_cp.number(bar.get('battlefield_pct'))
+            if val is not None and 0<=val<=100:return val
+    return None
+
+
+def _sb_nearest_target(packet,direct):
+    ctx=_sb_authoritative_edge_context(packet);px=_cp.positive(ctx.get('price'));tf=_cp.positive(ctx.get('exec_tf'))
+    if px is None or tf is None:return None
+    if direct=='LONG':
+        zones=[z for z in _sb_valid_fp_zones(packet) if z['side']=='SUPPLY' and z['tf']==tf and z['low']>px]
+        return min(zones,key=lambda z:z['low'],default=None)
+    zones=[z for z in _sb_valid_fp_zones(packet) if z['side']=='DEMAND' and z['tf']==tf and z['high']<px]
+    return max(zones,key=lambda z:z['high'],default=None)
+
+
+def _sb_structural_candidate(packet,setup,opt):
+    """Current candidate geometry only. A prior alert is not an execution or a proven still-actionable journey."""
+    md=_sb_setup_md(setup);fp=md.get('fp') or {};direct='LONG' if opt=='PE' else 'SHORT';ctx=_sb_authoritative_edge_context(packet)
+    tf=md.get('trigger_tf');event=fp.get('eventTime') or fp.get('event_time')
+    zid=str(fp.get('zoneId') or fp.get('zone_id') or '')
+    # Match actual confirmed L2 event (not setup trigger timestamp, which can be a touch).
+    typ='RUN_CONFIRMED' if 'BREAK' in str(md.get('setup_name') or setup.get('strategy_type') or '').upper() else 'DEFENCE_CONFIRMED'
+    candidates=[e for e in packet.get('_sb_l2_journey') or [] if e.get('kind')=='FP' and str(e.get('zone_id'))==zid and _cp.number(e.get('tf'))==_cp.number(tf) and e.get('type')==typ]
+    if candidates:event=max(candidates,key=lambda e:e['at'])['at']
+    pct=_sb_event_half(packet,event,tf)
+    out={'direction':direct,'event_at':event,'event_pct':pct,'status':'REVIEW','reason':'Verify event-time battlefield half, structural protection and current journey.'}
+    if pct is None:return out
+    if not (pct<50 if direct=='LONG' else pct>50):
+        out.update(status='TACTICAL_ONLY',reason='FP event did not occur in the required structural battlefield half; tactical eligibility remains independent.');return out
+    if typ=='RUN_CONFIRMED':
+        out['reason']='Correct-side break context; require separately verified protective FP and actual continuation/retest evidence. Do not infer role reversal.';return out
+    if not candidates:return out
+    try:origin=_cp.fp_identity(fp,tf)
+    except ValueError:return out
+    if origin not in _sb_valid_fp_zones(packet):return out
+    px=_cp.positive(ctx.get('price'));target=_sb_nearest_target(packet,direct)
+    if px is None or not target:return out
+    sl=origin['low'] if direct=='LONG' else origin['high'];tgt=target['low'] if direct=='LONG' else target['high']
+    risk=px-sl if direct=='LONG' else sl-px;reward=tgt-px if direct=='LONG' else px-tgt
+    if risk<=0 or reward<=0:return out
+    # Historical observations crossing the original distal must be reconciled, not silently ignored.
+    for bar in packet.get('_sb_bias_tape') or []:
+        at=_cp.ms(bar.get('bar_ms'));price=_cp.positive(bar.get('close'))
+        if at and _cp.ms(event) and at>_cp.ms(event) and price is not None and (price<sl if direct=='LONG' else price>sl):
+            out['reason']='Earlier adverse crossing requires structural chronology reconciliation.';return out
+    out.update(status='STRUCTURAL_CANDIDATE',sl=sl,target=tgt,rr=reward/risk,protective_fp=origin,target_fp=target,
+               reason='Verified correct-side defence and present FP geometry. Confirm continued journey, remaining risk/reward, no chase and all independent gates.')
+    return out
+
+
+def _sb_show_structural_candidate(c):
+    if not c:return
+    pct=c.get('event_pct');loc='' if pct is None else f' · event battlefield {pct:.1f}%'
+    if c.get('status')=='STRUCTURAL_CANDIDATE':st.caption(f"Structural {c['direction']} candidate{loc} · SL {c['sl']:g} · target {c['target']:g} · {c['rr']:.2f}R underlying. {c['reason']}")
+    else:st.caption(f"{c.get('status','REVIEW')}{loc} — {c.get('reason','')}")
+
+
+def _sb_render_current_renko(packet):
+    scan=str(packet.get('_gpt_scan_id') or '')
+    if not scan:return
+    prefix='sb_current_renko:'+scan
+    packet.pop('_sb_live_manual_renko',None);packet.pop('_sb_live_manual_sl',None)
+    with st.expander('Manual Renko AURORA (optional before Ask GPT)',expanded=False):
+        state=st.selectbox('Current Renko',['CHECK','BUY','SELL','NEUTRAL'],key=prefix+':state')
+        sl=st.text_input('Current underlying Renko SL',key=prefix+':sl')
+        if st.button('Confirm current observation',key=prefix+':confirm'):
+            p=_cp.positive((_sb_authoritative_edge_context(packet).get('row') or {}).get('close'));v=_cp.positive(sl)
+            valid=state=='NEUTRAL' or (state in ('BUY','SELL') and p is not None and v is not None and (v<p if state=='BUY' else v>p))
+            if valid:st.session_state[prefix+':confirmed']=(state,sl,_cp.now_iso())
+            else:st.error('Enter a valid current Renko observation and protective-side underlying SL.')
+        saved=st.session_state.get(prefix+':confirmed')
+        if saved and saved[:2]==(state,sl) and _edge_live_ok(packet) and _gpt_recent(packet.get('_gpt_completed_at')):
+            packet['_sb_live_manual_renko']=state;packet['_sb_live_manual_sl']=_cp.positive(sl);packet['_sb_live_manual_at']=saved[2]
+            st.caption('Confirmed for this scan only; no historical Renko reused.')
+        else:st.caption('Ask GPT will request the current manual Renko if not confirmed here.')
+
+
+def _sb_active_thesis_state(packet,e,direct):
+    """Conservative evidence check; unresolved chronology stays REVIEW, not a new trade."""
+    if e.get('type')!='DEFENCE_CONFIRMED':return 'UNRESOLVED'
+    try:f=_cp.fp_identity(e,e.get('tf'))
+    except ValueError:return 'UNRESOLVED'
+    if f not in _sb_valid_fp_zones(packet):return 'UNRESOLVED'
+    ctx=_sb_authoritative_edge_context(packet);px=_cp.positive(ctx.get('price'));at=_cp.ms(e.get('at'))
+    if px is None or at is None:return 'UNRESOLVED'
+    bars=packet.get('_sb_bias_tape') or []
+    anchor=next((x for x in bars if _cp.ms(x.get('bar_ms'))==at and _cp.number(x.get('tf'))==f['tf']),None)
+    if not anchor:return 'UNRESOLVED'
+    try:book=json.loads(anchor.get('fp_hurdles_json') or '[]')
+    except (TypeError,ValueError):return 'UNRESOLVED'
+    if not isinstance(book,list):return 'UNRESOLVED'
+    levels=[];ep=_cp.positive(anchor.get('close'))
+    if ep is None:return 'UNRESOLVED'
+    for z in book:
+        if not isinstance(z,dict) or str(z.get('status') or '').upper() in ('RUN','BROKEN','INVALID','INACTIVE','NONE','CONSUMED','FAILED') or str(z.get('event_type') or '').upper()=='RUN_CONFIRMED' or _sb_boolish(z.get('breach_pending')):continue
+        try:t=_cp.fp_identity(z,f['tf'])
+        except ValueError:continue
+        if t['tf']!=f['tf']:continue
+        if direct=='LONG' and t['side']=='SUPPLY' and t['low']>ep:levels.append(t['low'])
+        if direct=='SHORT' and t['side']=='DEMAND' and t['high']<ep:levels.append(t['high'])
+    if not levels:return 'UNRESOLVED'
+    target=min(levels) if direct=='LONG' else max(levels);stop=f['low'] if direct=='LONG' else f['high']
+    # Require observed, contiguous recorded-TF history to call the old thesis alive.
+    close_at=_cp.ms((ctx.get('row') or {}).get('bar_time'))
+    if close_at is None or _cp.number(ctx.get('exec_tf'))!=f['tf']:return 'UNRESOLVED'
+    step=int(f['tf']*60000)
+    observed={_cp.ms(x.get('bar_ms')):_cp.positive(x.get('close')) for x in bars if _cp.number(x.get('tf'))==f['tf'] and not x.get('synthetic')}
+    observed[close_at]=px
+    if close_at<=at or close_at-at>step*2000 or (close_at-at)%step:return 'UNRESOLVED'
+    path=[observed.get(t) for t in range(at+step,close_at+1,step)]
+    if not path or any(x is None for x in path):return 'UNRESOLVED'
+    if any((x<stop or x>=target) if direct=='LONG' else (x>stop or x<=target) for x in path):return 'UNRESOLVED'
+    return 'ALIVE' if (px>f['high'] if direct=='LONG' else px<f['low']) else 'UNRESOLVED'
+
+
+def _sb_show_directional_review(packet):
+    state=packet.get('_sb_live_manual_renko'); direct='LONG' if state=='BUY' else 'SHORT' if state=='SELL' else ''
+    if not direct:return
+    for trade in packet.get('open_trades') or []:
+        q=_cp.read_plan(trade)
+        if q and q['trade_type']=='STRUCTURAL' and q['direction']!=direct and str(trade.get('status') or '').upper() in ('ACTIVE','OPEN'):
+            st.error(f"AVOID opposing tactical {direct}: structural {q['direction']} campaign {trade.get('trade_id')} remains open. Manage locked FP SL first.");return
+    for e in reversed(packet.get('_sb_l2_journey') or []):
+        if e.get('kind')!='FP' or e.get('type') not in ('DEFENCE_CONFIRMED','RUN_CONFIRMED') or e.get('side') not in ('DEMAND','SUPPLY'):continue
+        d=('LONG' if e.get('side')=='DEMAND' else 'SHORT') if e['type']=='DEFENCE_CONFIRMED' else ('SHORT' if e.get('side')=='DEMAND' else 'LONG')
+        pct=_sb_event_half(packet,e.get('at'),e.get('tf'))
+        if pct is None or not (pct<50 if d=='LONG' else pct>50):continue
+        thesis=_sb_active_thesis_state(packet,e,d)
+        if d!=direct:
+            if thesis=='ALIVE':st.error(f'AVOID opposing tactical {direct}: verified earlier structural {d} journey remains intact. No execution is assumed.')
+            else:st.warning(f'Opposing historical structural {d} event found. WAIT on tactical {direct} until current thesis invalidation/completion is verified in Ask GPT.')
+            return
+        st.caption(f'Prior correct-side structural {d} event found ({thesis}). Prefer Structural if still actionable; same-side tactical only if independently eligible without duplicate exposure.');break
+    st.caption(f'Tactical {direct}: verify actual journey, independent target/R:R and no duplication. Ask GPT reconstructs the full structural thesis and applies the current locked gates before authorisation.')
 
 
 def _sb_record_user_confirmed_trade(
     store: Any, packet: Dict[str, Any], side: str, contract_type: str,
-    strike: Any, expiry: str, quantity: Any, thesis: str = "",
-    entry_price: Any = "", invalidation: Any = "",
-    option_premium: Any = "", premium_quote: Optional[Dict[str, Any]] = None,
+    strike: Any, expiry: str, quantity: Any, thesis: str = '',
+    entry_price: Any = '', invalidation: Any = '',
+    option_premium: Any = '', premium_quote: Optional[Dict[str, Any]] = None,
+    *, campaign_plan: Optional[Dict[str,Any]]=None, actual_fill: Any='',
 ) -> Dict[str, Any]:
-    """Record a real user-reported exposure without requiring an EDGE setup.
-
-    This does NOT assert the entry was recommended or that the supplied strike
-    was selected by ODME. Never submit orders. Preserve the locked campaign
-    manager's verified-protection requirement.
-    """
-    instrument = str(packet.get('instrument') or '').strip().upper()
-    side = str(side or '').strip().upper()
-    contract_type = str(contract_type or '').strip().upper()
-    if not instrument or side not in {'BUY','SELL'} or contract_type not in {'CE','PE','FUT','CASH','OTHER'}:
-        raise ValueError('Select an instrument, BUY/SELL and a valid contract type.')
-    if contract_type in {'CE','PE'} and _sb_num(str(strike).replace(',','')) is None:
-        raise ValueError('Enter the actual option strike you executed.')
-    lot_count=_sb_num(str(quantity or '').replace(',',''))
-    if lot_count is None or lot_count<=0:
-        raise ValueError('Enter a positive executed lots/quantity amount.')
-    if contract_type in {'CE','PE'} and not str(expiry or '').strip():
-        raise ValueError('Enter the actual executed option expiry.')
-    if invalidation not in ('', None) and _sb_num(str(invalidation).replace(',','')) is None:
-        raise ValueError('The optional underlying-price invalidation must be numeric.')
-    if entry_price not in ('', None) and (_sb_num(str(entry_price).replace(',','')) is None or _sb_num(str(entry_price).replace(',','')) <= 0):
-        raise ValueError('The underlying price at entry must be positive or left blank.')
-    if option_premium not in ('', None):
-        pv = _sb_num(str(option_premium).replace(',', ''))
-        if pv is None or pv <= 0:
-            raise ValueError('Option premium must be positive or left blank.')
-    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-    trade_id = f'SB-{uuid.uuid4().hex[:12].upper()}'
-    is_bull = (contract_type=='CE' and side=='BUY') or (contract_type=='PE' and side=='SELL') or (contract_type in {'FUT','CASH','OTHER'} and side=='BUY')
-    direction = 'BULLISH' if is_bull else 'BEARISH'
-    leg = {'leg_id':f'{trade_id}-E1','status':'ACTIVE','opened_at':now,
-           'source':'USER_CONFIRMED_ANYTIME','side':side,'option_type':contract_type,
-           'strike':_sb_management_value(strike),'expiry':str(expiry or '').strip(),
-           'quantity':_sb_management_value(quantity)}
-    ctx = _sb_authoritative_edge_context(packet)
-    row = ctx.get('row') or {}
-    tmd = {
-        'memory_schema':'SB_TRADE_USER_CONFIRMED_3',
-        'manual_anytime_entry':True,'entry_recorded_by_user':True,
-        'entry_readiness_at_recording':'USER_EXECUTED_NOT_EDGE_VERIFIED',
-        'origin_setup_name':'USER_RECORDED_TRADE',
-        'origin_setup_direction':direction,
-        'manual_entry_note':str(thesis or '').strip(),
-        'manual_entry_price_source':('EDGE_REFERENCE_AT_RECORDING' if entry_price not in ('',None) else 'NOT_AVAILABLE'),
-        'manual_entry_price_is_editable':True,
-        'management_family':'PRIMARY_CAMPAIGN_MANAGEMENT',
-        'management_revision':0,'current_exposure_source':'USER_CONFIRMED_ANYTIME',
-        'recorded_at':now,
-        'rulebook_version_at_recording':RULEBOOK_VERSION,
-    }
-    quote = premium_quote or {}
-    quoted = _sb_num(quote.get('premium'))
-    entered = _sb_num(option_premium)
-    if contract_type == 'CASH' and entry_price not in ('', None):
-        leg['entry_price'] = _sb_num(entry_price)
-        leg['entry_price_source'] = 'USER_EDITABLE_MARKET_REFERENCE'
-    if contract_type in {'CE','PE'} and entered is not None:
-        tmd['option_entry_premium'] = float(entered)
-        tmd['option_entry_premium_source'] = ('ODME_QUOTE_AT_RECORDING' if
-            quoted is not None and abs(quoted - entered) < 1e-8 else 'USER_CONFIRMED_PRICE')
-        leg['entry_premium'] = float(entered)
-        leg['entry_premium_source'] = tmd['option_entry_premium_source']
-        if quote:
-            tmd['option_quote_reference'] = quote
-    # Lock only a current verified protection map at the recording timestamp.
-    # Historical fill-time protection cannot be reconstructed from this map.
-    protection = _sb_auto_entry_protection(packet, contract_type, strike, now, expiry)
-    if protection:
-        tmd['locked_protection'] = protection
-        tmd['protection_state'] = 'AUTO_LOCKED_AT_RECORDING'
-    else:
-        tmd['protection_state'] = 'UNVERIFIED_REVIEW_REQUIRED'
-    market_state = {'price':_sb_num(row.get('close')),'recorded_underlying_price':_sb_num(entry_price),'macro':row.get('macro'),
-                    'exec_of':row.get('exec_of'),
-                    'snapshot_at_recording':True,
-                    'underlying_price_source':('EDGE_AT_RECORDING' if _edge_live_ok(packet) and
-                        _sb_num(row.get('close')) is not None else 'LAST_EDGE_REFERENCE'),
-                    'edge_bar_time_ms':row.get('bar_time'),
-                    'actual_entry_timestamp_unknown':True}
-    trade = {
-        'instrument':instrument,'trade_id':trade_id,'status':'ACTIVE',
-        'strategy_type':'USER_RECORDED_TRADE','direction':direction,
-        'created_at':now,'updated_at':now,'closed_at':'',
-        'scan_id':(packet.get('memory') or {}).get('scan_id') or '',
-        'mode':packet.get('mode') or 'USER_CONFIRMED',
-        'action':'TRADE_TAKEN','thesis':str(thesis or '').strip() or 'User-confirmed trade; no EDGE entry signal claimed.',
-        'entry_reference':_sb_management_value(entry_price),
-        'target':'','invalidation':_sb_management_value(invalidation),
-        'legs_json':json.dumps([leg],separators=(',',':'),default=str),
-        'market_state_json':json.dumps(market_state,separators=(',',':'),default=str),
-        'metadata_json':json.dumps(tmd,separators=(',',':'),default=str),
-    }
-    return store.upsert_superbrain_trade(trade)
+    """Record actual user-confirmed execution. No recommendation or order implied."""
+    instrument=str(packet.get('instrument') or '').strip().upper()
+    side=str(side or '').upper(); contract_type=str(contract_type or '').upper()
+    direct=_cp.exposure_direction(side,contract_type)
+    qty=_cp.positive(quantity); fill=_cp.positive(actual_fill if contract_type not in ('CE','PE') else option_premium)
+    if not instrument or not direct or qty is None or fill is None:raise ValueError('Actual instrument, side, contract, fill/premium and positive quantity required.')
+    if contract_type in ('CE','PE') and not _cp.positive(strike):raise ValueError('Actual option strike required.')
+    if contract_type in ('CE','PE','FUT') and not str(expiry or '').strip():raise ValueError('Actual contract expiry required.')
+    if not campaign_plan or campaign_plan.get('direction')!=direct:raise ValueError('Confirmed trade type, exact underlying SL/target and direction required.')
+    now=_cp.now_iso(); tid=f'SB-{uuid.uuid4().hex[:12].upper()}'
+    leg={'leg_id':tid+'-E1','status':'ACTIVE','opened_at':now,'source':'USER_CONFIRMED_ANYTIME','side':side,
+         'option_type':contract_type,'strike':_cp.positive(strike) if contract_type in ('CE','PE') else '',
+         'expiry':str(expiry or '').strip(),'quantity':qty}
+    if contract_type in ('CE','PE'):leg.update(entry_premium=fill,entry_premium_source='USER_CONFIRMED_ACTUAL_FILL')
+    else:leg.update(entry_price=fill,entry_price_source='USER_CONFIRMED_ACTUAL_FILL')
+    ref=_cp.positive(entry_price)
+    if contract_type in ('CASH','FUT') and ref is None:ref=fill
+    row=(_sb_authoritative_edge_context(packet).get('row') or {})
+    md={'memory_schema':'SB_TRADE_USER_CONFIRMED_4','manual_anytime_entry':True,'entry_recorded_by_user':True,
+        'entry_readiness_at_recording':'USER_EXECUTED_NOT_RULE_APPROVED_BY_RECORDING','origin_setup_name':'USER_RECORDED_TRADE',
+        'origin_setup_direction':direct,'manual_entry_note':str(thesis or '').strip(),'management_family':'PRIMARY_CAMPAIGN_MANAGEMENT',
+        'management_revision':0,'current_exposure_source':'USER_CONFIRMED_ANYTIME','recorded_at':now,
+        'rulebook_version_at_recording':RULEBOOK_VERSION,'policy_revision':_cp.POLICY,'campaign_plan':campaign_plan,
+        'actual_entry_price':fill,'actual_entry_quantity':qty,'manual_entry_price_source':'USER_CONFIRMED_REFERENCE' if ref is not None else 'NOT_AVAILABLE'}
+    if contract_type in ('CE','PE'):
+        md.update(option_entry_premium=fill,option_entry_premium_source='USER_CONFIRMED_ACTUAL_FILL',active_option_entry_premium=fill,active_option_entry_premium_source='USER_CONFIRMED_ACTUAL_FILL')
+    if premium_quote:md['option_quote_reference']=premium_quote
+    market={'price':_sb_num(row.get('close')),'recorded_underlying_price':ref,'snapshot_at_recording':True,
+            'edge_bar_time_ms':row.get('bar_time'),'exec_of':row.get('exec_of'),'actual_entry_timestamp_unknown':True}
+    trade={'instrument':instrument,'trade_id':tid,'status':'ACTIVE','strategy_type':campaign_plan['trade_type'],
+        'direction':direct,'created_at':now,'updated_at':now,'closed_at':'','scan_id':(packet.get('memory') or {}).get('scan_id') or '',
+        'mode':'USER_RECORDED','action':'TRADE_TAKEN','thesis':str(thesis or '').strip() or 'Actual executed trade; recording is not approval.',
+        'entry_reference':ref if ref is not None else '','target':campaign_plan['target'],'invalidation':campaign_plan['sl'],
+        'legs_json':json.dumps([leg],separators=(',',':'),default=str),'market_state_json':json.dumps(market,separators=(',',':'),default=str),
+        'metadata_json':json.dumps(md,separators=(',',':'),default=str)}
+    if not _cp.read_plan(trade):raise ValueError('Campaign plan failed canonical alert validation.')
+    return _sb_save_campaign_verified(store,trade)
 
 
 def _sb_render_anytime_entry(store: Any, instrument: str, packet: Dict[str,Any]) -> None:
-    """Visible even with no FP, no pending setup, WAIT, or stale scan."""
-    key = f'anytime_recorded_{instrument}'
+    key=f'anytime_recorded_{instrument}'
     if st.session_state.get(key):
-        st.success(f"Trade saved and verified: {st.session_state[key]}. It will appear under Active campaigns.")
+        st.success(f"Trade saved and verified: {st.session_state[key]}.")
         if st.button('Record another executed trade',key=f'anytime_again_{instrument}'):
-            st.session_state.pop(key,None)
-            st.rerun()
+            st.session_state.pop(key,None);st.rerun()
         return
-    st.caption('Already executed a trade? Record it regardless of the current EDGE entry verdict. Recording is not an endorsement of the entry.')
-    option_enabled = bool((packet.get('mapping') or {}).get('odme_scan_enabled'))
-    default_type = 'CE' if option_enabled else 'CASH'
-    recommended = {}
-    if option_enabled and _edge_live_ok(packet) and packet.get('odme_live'):
-        pending = [r for r in _sb_pending_setups(store, instrument, packet)
-                   if str(r.get('status') or '').upper() == 'PENDING_ENTRY']
-        if pending:
-            aurora = st.selectbox('Renko AURORA at entry (manual)',
-                ['CHECK','BULLISH','NEUTRAL','BEARISH'],
-                key=f'anytime_manual_renko_{instrument}',
-                help='Manual Renko AURORA input; candle AURORA and liquidity remain optional context.')
-            for setup in pending:
-                matrix = _edge_entry_matrix_for(setup, packet)
-                choice = (matrix.get('choices') or {}).get(aurora)
-                if choice and choice.get('status') == 'ENTRY READY' and choice.get('strike') is not None:
-                    recommended = {'option_type': matrix.get('option_type'),
-                                   'strike': choice.get('strike'), 'rank': choice.get('rank'),
-                                   'record_id': setup.get('record_id'), 'aurora': aurora}
-                    break
-            if recommended:
-                st.success(f"Suggested SELL {recommended['strike']:g} {recommended['option_type']} · L{recommended['rank']} — fields below remain editable.")
-            elif aurora != 'CHECK':
-                st.caption('No verified entry-ready strike for this Renko AURORA condition; manual historical recording remains possible.')
-    type_key = f'anytime_type_{instrument}'
-    rec_type_key = type_key + '_recommendation'
-    rec_type_id = (recommended.get('record_id'), recommended.get('aurora'), recommended.get('option_type'))
-    if recommended and st.session_state.get(rec_type_key) != rec_type_id:
-        # Do not clobber a manually changed contract type on reruns.
-        if type_key not in st.session_state or st.session_state.get(type_key) == default_type or st.session_state.get(type_key) == st.session_state.get(rec_type_key + '_type'):
-            st.session_state[type_key] = recommended['option_type']
-        st.session_state[rec_type_key] = rec_type_id
-        st.session_state[rec_type_key + '_type'] = recommended['option_type']
-    typelist = list(dict.fromkeys([recommended.get('option_type') or default_type,'CE','PE','FUT','CASH','OTHER']))
-    opt = st.selectbox('Executed contract type',typelist,key=f'anytime_type_{instrument}')
-    side_choices = ['BUY','SELL'] if opt == 'CASH' else ['SELL','BUY']
-    side = st.selectbox('Executed side', side_choices, key=f'anytime_side_{instrument}')
-    is_option = opt in {'CE', 'PE'}
-    if is_option:
-        strike_key = f'anytime_strike_{instrument}'
-        suggestion_id = (recommended.get('record_id'), recommended.get('aurora'),
-                         recommended.get('option_type'), recommended.get('strike'))
-        if recommended and opt == recommended.get('option_type') and st.session_state.get(strike_key+'_suggestion') != suggestion_id:
-            st.session_state[strike_key+'_suggestion'] = suggestion_id
-            st.session_state[strike_key] = str(recommended['strike'])
-        strike = st.text_input('Actual option strike (required for CE/PE)',key=strike_key)
-
-        expiry = st.text_input('Expiry',value=str((packet.get('mapping') or {}).get('selected_expiry') or ''),key=f'anytime_expiry_{instrument}')
-        quantity = st.text_input('Lots / quantity',key=f'anytime_qty_{instrument}')
-    else:
-        strike, expiry = '', ''
-        quantity = st.text_input('Number of shares' if opt == 'CASH' else 'Contracts / quantity', key=f'anytime_qty_{instrument}')
-    thesis = st.text_input('Trade thesis (editable)',value=str((packet.get('analysis') or {}).get('bias_reason') or ''),
-                           key=f'anytime_thesis_{instrument}',placeholder='Why you took this trade')
-    ref = _sb_reference_price(packet)
-    # Always expose the prefilled reference as an editable field. Never claim a fill.
-    ref_key = f'anytime_underlying_price_{instrument}'
-    current_ref_identity = (ref.get('bar_time'), ref.get('source'))
-    if st.session_state.get(f'{ref_key}_identity') != current_ref_identity:
-        st.session_state[f'{ref_key}_identity'] = current_ref_identity
-        st.session_state[ref_key] = str(ref['price']) if ref['price'] is not None else ''
-    recorded_price = st.text_input('Cash purchase price (editable)' if opt == 'CASH' else
-                                   'Underlying price at recording (editable)', key=ref_key)
-    st.caption(f"Auto-filled from {ref['source'].replace('_', ' ').lower()}. Reference quote, not verified broker execution. Edit to record actual fill if known.")
-    quote = _sb_entry_quote(packet, opt, strike, expiry) if is_option else {}
-    quote_key = f'anytime_premium_key_{instrument}'
-    # Contract identity controls auto-prefill; reruns do not reset a manual edit.
-    quote_identity = (opt, str(strike), str(expiry), quote.get('premium'))
-    if st.session_state.get(quote_key) != quote_identity:
-        st.session_state[quote_key] = quote_identity
-        st.session_state[f'anytime_premium_{instrument}'] = str(quote.get('premium')) if quote else ''
-    premium = ''
-    if is_option:
-        premium = st.text_input('Option premium at entry (editable)',key=f'anytime_premium_{instrument}',
-                                help='Fresh exact-matched ODME LTP is indicative. Change it to actual fill if known.')
-        st.caption('Fresh exact ODME premium prefilled.' if quote else 'No fresh matching premium. Leave blank if actual price is unknown.')
-    invalidation = st.text_input('Your underlying-price invalidation (optional)',key=f'anytime_invalidation_{instrument}',
-                                 help='Only if you have an actual price level that invalidates your thesis; not an option premium.')
-    missing = (is_option and (_sb_num(str(strike).replace(',','')) is None or not str(expiry or '').strip())) or (_sb_num(str(quantity or '').replace(',','')) is None or (_sb_num(str(quantity or '').replace(',','')) or 0)<=0)
-    if missing: st.caption('Enter actual quantity, and option strike/expiry where applicable, to record the exposure.')
-    if st.button('I executed this trade — record campaign',type='primary',use_container_width=True,
-                 disabled=missing,key=f'anytime_submit_{instrument}'):
+    st.caption('Record only actual executed exposure. A saved plan enables confirmed-close alerts; recording is not trade approval.')
+    opt_enabled=bool((packet.get('mapping') or {}).get('odme_scan_enabled'))
+    types=['CE','PE','FUT','CASH','OTHER'] if opt_enabled else ['FUT','CASH','OTHER']
+    k=lambda field:f'campaign_entry:{instrument}:{field}'
+    opt=st.selectbox('Executed contract type',types,key=k('contract'))
+    side=st.selectbox('Executed side',['BUY','SELL'],key=k('side'))
+    direct=_cp.exposure_direction(side,opt)
+    st.caption(f'Underlying direction: {direct}')
+    strike=st.text_input('Actual strike',key=k('strike')) if opt in ('CE','PE') else ''
+    expiry=st.text_input('Actual expiry',key=k('expiry:'+opt)) if opt in ('CE','PE','FUT') else ''
+    qty=st.text_input('Actual lots / quantity',key=k('qty'))
+    quote=_sb_entry_quote(packet,opt,strike,expiry) if opt in ('CE','PE') else {}
+    if quote:st.caption(f"Current indicative option premium: {quote['premium']:g} (not actual fill).")
+    fill=st.text_input('Actual executed premium' if opt in ('CE','PE') else 'Actual execution price',key=k('fill:'+opt))
+    ref=_sb_reference_price(packet)
+    if ref.get('price') is not None:st.caption(f"Observed underlying reference: {ref['price']:g} ({ref['source']}).")
+    underlying=st.text_input('Underlying entry reference (if known)',key=k('underlying'))
+    thesis=st.text_input('Actual trade thesis / reason',key=k('thesis'))
+    values=_sb_plan_fields(packet,direct,k('plan'))
+    confirm=st.checkbox('I confirm actual execution and these exact underlying SL / target levels',key=k('confirm'))
+    if st.button('I executed this trade — record campaign',type='primary',use_container_width=True,key=k('save'),disabled=not confirm):
         try:
-            if type(store).__name__=='LocalStore':
-                raise RuntimeError('Cannot persist this campaign: the app is using LocalStore, not Google Sheet storage.')
-            trade = _sb_record_user_confirmed_trade(store,packet,side,opt,strike,expiry,quantity,thesis,
-                recorded_price,invalidation,premium,quote)
-            tid = str(trade.get('trade_id') or '').strip()
-            if not tid:raise RuntimeError('The store did not return a trade ID.')
-            saved = store.list_superbrain_trades(instrument=instrument,open_only=False)
-            if saved is None or saved.empty or 'trade_id' not in saved.columns or not saved['trade_id'].astype(str).eq(tid).any():
-                raise RuntimeError(f'Write could not be verified in persistent storage: {tid}.')
-            packet['open_trades'] = [t for t in (packet.get('open_trades') or []) if str(t.get('trade_id'))!=tid]+[trade]
-            packet['_gpt_campaign_changed'] = True
-            st.session_state.public_superbrain_last = packet
-            st.session_state[key] = tid
-            st.session_state['superbrain_notice'] = f'User-confirmed campaign {tid} recorded and verified. Management applies on the next scan.'
-            st.rerun()
-        except Exception as exc:
-            st.error(f'Campaign NOT confirmed as saved: {type(exc).__name__}: {exc}')
+            if not str(thesis or '').strip():raise ValueError('Enter the actual trade thesis.')
+            if underlying.strip() and not _cp.positive(underlying):raise ValueError('Underlying reference must be positive or blank.')
+            initial=_cp.positive(underlying) or (_cp.positive(fill) if opt not in ('CE','PE') else None)
+            q=_cp.build_plan(values.pop('kind'),direct,values.pop('sl'),values.pop('target'),entry=initial,confirmed=confirm,**values)
+            trade=_sb_record_user_confirmed_trade(store,packet,side,opt,strike,expiry,qty,thesis,underlying,q['sl'],fill if opt in ('CE','PE') else '',quote,campaign_plan=q,actual_fill=fill)
+            tid=trade['trade_id'];packet['open_trades']=[t for t in packet.get('open_trades') or [] if str(t.get('trade_id'))!=tid]+[trade]
+            packet['_gpt_campaign_changed']=True;st.session_state.public_superbrain_last=packet
+            st.session_state[key]=tid;st.session_state['superbrain_notice']='Campaign plan recorded and read back. Scan again for fresh management.';st.rerun()
+        except Exception as exc:st.error(f'Campaign not confirmed saved: {exc}')
 
 
 def _sb_render_trade_confirmation(store: Any, instrument: str, packet: Dict[str, Any]) -> None:
@@ -3788,42 +3848,33 @@ def _sb_live_defence_entry_gate(setup: Dict[str, Any], packet: Dict[str, Any],
     )}
 
 
-def _edge_entry_matrix_for(row: Dict[str, Any], packet: Dict[str, Any]) -> Dict[str, Any]:
-    opt = _edge_option_for_setup(row)
-    if not opt:
-        return {"status":"WAIT","reason":"Unknown option direction","choices":{}}
-    if not _edge_live_ok(packet):
-        return {"status":"WAIT","reason":"EDGE on correct execution timeframe is not ACTIVE or FP book is unavailable.","choices":{}}
-    ctx = _sb_authoritative_edge_context(packet)
-    live_break = _sb_live_break_entry_gate(row, packet, ctx)
-    if live_break["status"] != "PASS":
-        return {"status": live_break["status"], "reason": live_break["reason"], "choices": {}, "option_type": opt}
-    live_defence = _sb_live_defence_entry_gate(row, packet, ctx)
-    if live_defence["status"] != "PASS":
-        return {"status": live_defence["status"], "reason": live_defence["reason"], "choices": {}, "option_type": opt}
-    if str(row.get("status") or "").upper() != "PENDING_ENTRY":
-        return {"status":"WAIT","reason":"No pending EDGE entry trigger.","choices":{}}
-    lm = _sb_combined_level_ladder(packet, packet.get("analysis") or {})
-    ladder = lm.get("below") if opt == "PE" else lm.get("above")
-    odme = _sb_odme_data(packet)
-    safer = _sb_num(_sb_first(odme, "safer_sell_pe", "safe_pe") if opt == "PE" else _sb_first(odme, "safer_sell_ce", "safe_ce"))
-    # The applicable ODME safer strike is a non-negotiable boundary, even
-    # when the EDGE structural ladder offers a nearer listed option.
-    def listed_safer_selector(ot, boundary):
-        if safer is None:
-            return None
-        vals = reversed(_sb_live_option_strikes(packet)) if ot == 'PE' else _sb_live_option_strikes(packet)
-        return next((v for v in vals if
-                (v < boundary-1e-9 and v <= safer+1e-9 if ot == 'PE'
-                 else v > boundary+1e-9 and v >= safer-1e-9)), None)
-    result = _edge_entry_matrix(
-        opt, ctx.get('row',{}).get('exec_of'), _sb_odme_assessment(packet),
-        ladder or [], bool(packet.get('odme_live') and safer is not None),
-        bool(lm.get('level_rank_reliable')),
-        listed_safer_selector, None
-    )
-    result["level_map"] = lm
-    return result
+def _edge_entry_matrix_for(row: Dict[str,Any],packet: Dict[str,Any])->Dict[str,Any]:
+    opt=_edge_option_for_setup(row)
+    if not opt or not _edge_live_ok(packet):return {'status':'WAIT','reason':'Current required EDGE or option direction unavailable.','choices':{}}
+    ctx=_sb_authoritative_edge_context(packet)
+    for gate in (_sb_live_break_entry_gate,_sb_live_defence_entry_gate):
+        res=gate(row,packet,ctx)
+        if res['status']!='PASS':return {'status':res['status'],'reason':res['reason'],'choices':{},'option_type':opt}
+    if str(row.get('status') or '').upper()!='PENDING_ENTRY':return {'status':'WAIT','reason':'No pending FP event.','choices':{},'option_type':opt}
+    lm=_sb_combined_level_ladder(packet,packet.get('analysis') or {})
+    ladder=(lm.get('below') if opt=='PE' else lm.get('above')) or []
+    assessment=_sb_odme_assessment(packet)
+    if str(assessment.get('regime') or '')=='UNKNOWN' or (str(assessment.get('expansion_risk') or '').upper() in ('HIGH','ELEVATED') and str(assessment.get('expansion_direction') or '').upper() not in ('UPSIDE','DOWNSIDE')):
+        return {'status':'WAIT','reason':'Directional expansion assessment unverified.','choices':{},'option_type':opt}
+    expiry=str((packet.get('mapping') or {}).get('selected_expiry') or '')
+    def listed(ot,boundary):
+        values=list(reversed(_sb_live_option_strikes(packet))) if ot=='PE' else _sb_live_option_strikes(packet)
+        return next((v for v in values if (v<boundary if ot=='PE' else v>boundary)
+                     and _sb_genuine_intervening_barrier(ladder,v,ot) and _sb_entry_quote(packet,ot,v,expiry)),None)
+    r=_edge_entry_matrix(opt,ctx.get('row',{}).get('exec_of'),assessment,ladder,bool(packet.get('odme_live')),
+                         bool(lm.get('level_rank_reliable')),listed,None)
+    # Structural and tactical trades require same-direction Renko; no neutral or opposite matrix entry.
+    required='BULLISH' if opt=='PE' else 'BEARISH'
+    r['choices']={k:v for k,v in (r.get('choices') or {}).items() if k==required}
+    if r.get('status')=='ENTRY READY' and not any(x.get('status')=='ENTRY READY' for x in r['choices'].values()):r['status']='WAIT'
+    r['level_map']=lm;r['trade_authorisation']='RANK_EVIDENCE_ONLY_REQUIRES_CURRENT_STRUCTURAL_OR_TACTICAL_GATES'
+    r['structural_context']=_sb_structural_candidate(packet,row,opt)
+    return r
 
 
 def _sb_evaluate_pending_setup(row: Dict[str, Any], packet: Dict[str, Any]) -> Dict[str, Any]:
@@ -3907,7 +3958,7 @@ def _edge_locked_breaks(packet:Dict[str,Any],locked:Dict[str,Any],opt:str) -> Di
     return ret
 
 
-def _edge_manage_trade(packet:Dict[str,Any], trade:Dict[str,Any]) -> List[Dict[str,Any]]:
+def _edge_manage_legacy_trade(packet:Dict[str,Any], trade:Dict[str,Any]) -> List[Dict[str,Any]]:
     """Locked L2/L3 break management, without AURORA or additional opposing legs."""
     ctx=_sb_authoritative_edge_context(packet)
     of=str((ctx.get("row") or {}).get("exec_of") or "NEUTRAL")
@@ -3962,7 +4013,7 @@ def _edge_manage_trade(packet:Dict[str,Any], trade:Dict[str,Any]) -> List[Dict[s
             if action['action']=='HOLD':
                 action['reason']+=" ROLL IN is optional only when a fresh scan verifies sufficient premium benefit and maintained protection."
         if action.get('action') == 'ROLL OUT' and action.get('target') is not None:
-            check = _sb_roll_target_check(packet, leg, action['target'], 'OUT')
+            check = _sb_roll_target_check(packet, leg, action['target'], 'OUT', trade=trade)
             if not check.get('eligible'):
                 action = {'action': 'EXIT REVIEW', 'reason':
                           'Outward target NOT verified: ' + str(check.get('reason')) +
@@ -3983,49 +4034,22 @@ def _edge_manage_trade(packet:Dict[str,Any], trade:Dict[str,Any]) -> List[Dict[s
     return results
 
 
-def _sb_render_cash_confirmed_campaigns(store: Any, instrument: str, packet: Dict[str, Any],
-                                        bias: Dict[str,Any], healthy: bool) -> None:
-    """Review USER-CONFIRMED cash/future exposure even if EDGE has no new FP entry.
-
-    There is no automatic option L2/L3 risk management for cash. Use the user-
-    provided invalidation only when the required EDGE TF is live and current.
-    """
-    trades=[]
-    try:
-        df=store.list_superbrain_trades(instrument=instrument,open_only=True)
-        if df is not None and not df.empty:trades=df.to_dict('records')
-    except Exception:
-        trades=[t for t in (packet.get('open_trades') or []) if str(t.get('status') or '').upper()=='ACTIVE']
-    active=[]
-    for tr in trades:
-        if str(tr.get('status') or '').upper() in {'ACTIVE','OPEN'}:
-            legs=_sb_active_leg_rows(tr)
-            if any(str(x['leg'].get('option_type') or '').upper() in {'CASH','FUT','OTHER'} for x in legs):
-                active.append(tr)
-    if not active:return
+def _sb_render_cash_confirmed_campaigns(store: Any,instrument: str,packet: Dict[str,Any],bias: Dict[str,Any],healthy: bool)->None:
+    trades=[t for t in packet.get('open_trades') or [] if str(t.get('status') or '').upper() in ('ACTIVE','OPEN')]
+    if not trades:return
     st.markdown('### Active campaigns')
-    spot=_sb_num((_sb_authoritative_edge_context(packet).get('row') or {}).get('close'))
-    bias_name=str(bias.get('label') or 'UNAVAILABLE')
-    for trade in active:
-        st.write(f"**{trade.get('trade_id') or 'Campaign'} · {_sb_exposure_text(trade)}**")
-        inv=_sb_num(trade.get('invalidation'))
-        side=str(trade.get('direction') or '').upper()
-        if not healthy or spot is None:
-            status='DATA NOT VERIFIED';call='REVIEW — NO LIVE EDGE CONFIRMATION'
-        elif inv is not None and ((side=='BULLISH' and spot<=inv) or (side=='BEARISH' and spot>=inv)):
-            status='USER PLAN INVALIDATED';call='EXIT — RECORDED INVALIDATION CROSSED'
-        elif inv is None:
-            status='RISK PLAN UNVERIFIED';call='REVIEW — RECORD INVALIDATION'
-        else:
-            opposes=('BULLISH' in bias_name and side=='BEARISH') or ('BEARISH' in bias_name and side=='BULLISH')
-            status='ON WATCH — OPPOSING EDGE JOURNEY' if opposes else 'ON PLAN — STOP NOT CROSSED'
-            call='HOLD / REVIEW' if opposes else 'HOLD'
-        packet.setdefault('_gpt_campaign_reference',[]).append({'trade':trade,'plan':status,'action':call,'bias':bias_name})
-        st.markdown(f'**Plan:** {status}')
-        st.write(f'**Behaviour:** {bias_name}. Current EDGE journey is informational; the user-recorded invalidation is the only executable risk boundary available for this cash/futures campaign.')
-        st.info(f'**{call}** · No option-roll recommendation applies.')
+    for trade in trades:
+        st.write(f"**{trade.get('trade_id')} · {_sb_exposure_text(trade)}**")
+        _sb_render_campaign_plan(store,packet,trade)
+        decisions=_edge_manage_trade(packet,trade) if healthy else [{'action':'REVIEW','reason':'PAUSED — no verified live EDGE.'}]
+        for d in decisions:
+            readout=_sb_campaign_plain_language(trade,d,bias,packet)
+            packet.setdefault('_gpt_campaign_reference',[]).append({'trade_id':trade.get('trade_id'),'decision':d,'display':readout})
+            st.markdown(f"**Plan:** {readout['status']}")
+            st.write(f"**Behaviour:** {readout['behavior']}")
+            st.info(f"**{readout['action']}** — {readout['reason']}")
         with st.expander('Record executed management adjustment',expanded=False):
-            _sb_render_management_confirmation(store,packet,trade,{},packet.get('analysis') or {},final_decisions=[])
+            _sb_render_management_confirmation(store,packet,trade,{},packet.get('analysis') or {},final_decisions=decisions)
 
 
 def _sb_render_edge_cash_terminal(store: Any, instrument: str, packet: Dict[str, Any]) -> None:
@@ -4036,6 +4060,7 @@ def _sb_render_edge_cash_terminal(store: Any, instrument: str, packet: Dict[str,
     _sb_render_freshness(packet)
     cash_bias = _sb_show_market_bias(packet, ctx, healthy) or {}
     _sb_render_cash_confirmed_campaigns(store,instrument,packet,cash_bias,healthy)
+    if healthy:_sb_show_directional_review(packet)
     with st.expander('Record trade taken (anytime — including WAIT)', expanded=False):
         _sb_render_anytime_entry(store,instrument,packet)
     if not healthy:
@@ -4048,9 +4073,9 @@ def _sb_render_edge_cash_terminal(store: Any, instrument: str, packet: Dict[str,
     pending = [s for s in _sb_pending_setups(store, instrument, packet) if
                str(s.get('status') or '').upper() == 'PENDING_ENTRY']
     if not pending:
-        st.warning("**WAIT** — No current EDGE Level 2 defence or confirmed FP-break entry setup. FP touch alone is not an entry.")
+        st.info("No fresh FP entry setup. An earlier still-actionable structural event or independent tactical journey may qualify; use Ask GPT. FP touch alone is not an entry.")
         return
-    st.markdown('### Direct trade decision — no ODME')
+    st.markdown('### Renko AURORA')
     emitted=0
     for setup in pending:
         md=_sb_setup_md(setup)
@@ -4100,15 +4125,13 @@ def _sb_render_edge_cash_terminal(store: Any, instrument: str, packet: Dict[str,
             if ms is None or now_ms is None or not (0<=now_ms-ms<=tf*60000*3):
                 continue
         key=str(setup.get('record_id') or name)
-        aur=st.selectbox('Renko AURORA (manual)', ['CHECK','BULLISH','NEUTRAL','BEARISH'],
-                         format_func=lambda a: 'Check AURORA' if a=='CHECK' else a.title(),
-                         key=f'cash_aurora_{instrument}_{key}')
+        aur={'BUY':'BULLISH','SELL':'BEARISH','NEUTRAL':'NEUTRAL'}.get(packet.get('_sb_live_manual_renko'),'CHECK')
         dec=_edge_cash_entry_signal(name,values,ctx.get('price'),healthy,aur)
         packet.setdefault('_gpt_entry_reference',[]).append({'setup':setup,'current_fp':values,'manual_renko':aur,'decision':dec})
         if dec.get('status')=='WAIT':
             st.warning(f"**WAIT** — {dec['reason']}")
         elif dec.get('status')=='ENTRY READY':
-            st.success(f"**{dec['direction']} — ENTRY READY** · {dec['reason']}")
+            st.info(f"**{dec['direction']} — FP candidate only** · {dec['reason']} Confirm correct event half, actual protection, target/RR and current campaign priority via Ask GPT.")
         else:
             st.info(f"**{dec.get('direction') or 'WAIT'} if AURORA {dec.get('required_aurora') or 'agrees'}** · {dec['reason']}")
         if dec.get('direction'):
@@ -4247,7 +4270,8 @@ def _sb_campaign_plain_language(trade: Dict[str,Any], decision: Dict[str,Any],
     reason=str(decision.get('reason') or '').strip()
     md=_sb_json(trade.get('metadata_json') or '')
     option=str(decision.get('option_type') or '').upper()
-    expected='BEARISH' if option=='CE' else 'BULLISH' if option=='PE' else str(trade.get('direction') or '').upper()
+    plan=_cp.read_plan(trade)
+    expected=('BULLISH' if plan['direction']=='LONG' else 'BEARISH') if plan else ('BEARISH' if option=='CE' else 'BULLISH' if option=='PE' else str(trade.get('direction') or '').upper())
     bias_name=str(bias.get('label') or '').upper()
     # A label such as BEARISH PRESSURE / DOWNSIDE FAILURE describes bearish
     # *control* failing to move price. It is not a bearish price verdict.
@@ -4272,7 +4296,7 @@ def _sb_campaign_plain_language(trade: Dict[str,Any], decision: Dict[str,Any],
     if _sb_num(md.get('management_revision')) not in (None, 0):
         record_price=None
     price_effect='UNKNOWN'
-    if (option in {'PE','CE'} and spot is not None and record_price is not None
+    if (not plan and option in {'PE','CE'} and spot is not None and record_price is not None
             and record_price>0 and _edge_live_ok(packet)):
         difference=(spot-record_price)/record_price
         if abs(difference)>=0.001:  # Ignore small changes (0.10%) around recording.
@@ -4353,12 +4377,17 @@ def _sb_campaign_plain_language(trade: Dict[str,Any], decision: Dict[str,Any],
     # FP/ODME management is otherwise HOLD. Never infer a stop from market bias.
     invalidation=_sb_num(trade.get('invalidation'))
     spot=_sb_num((_sb_authoritative_edge_context(packet).get('row') or {}).get('close'))
-    if invalidation is not None and spot is not None and _edge_live_ok(packet) and expected in {'BULLISH','BEARISH'}:
+    if not _cp.read_plan(trade) and invalidation is not None and spot is not None and _edge_live_ok(packet) and expected in {'BULLISH','BEARISH'}:
         violated=spot<=invalidation if expected=='BULLISH' else spot>=invalidation
         if violated:
             display='EXIT — USER INVALIDATION'
             status='USER-LOCKED PLAN INVALIDATED'
             reason='Current underlying price has crossed the invalidation level you recorded; do not treat the existing HOLD/roll map as permission to ignore your stop.'
+    if plan:
+        status=f"{plan['trade_type']} {plan['direction']} · SL {_sb_fmt_level(plan['sl'])} · Target {_sb_fmt_level(plan['target'])}"
+        commentary=(paragraphs[0] if paragraphs else 'Current EDGE journey reviewed against the locked underlying plan.')
+        if spot is not None:commentary=f'Observed EDGE close {_sb_fmt_level(spot)}. '+commentary
+        display=raw_action if raw_action!='EXIT REVIEW' or 'ODME' in reason else 'EXIT — VERIFY BREAK'
     if not commentary:
         commentary='EDGE price journey is not independently verified on this scan.'
     return {'status':status,'behavior':commentary,'action':display,
@@ -4420,6 +4449,18 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                 summary['verified_quotes']=[q for opt,strike in sorted(pairs,key=str)
                     if opt in {'CE','PE'} and strike is not None
                     for q in [_sb_entry_quote(packet,opt,strike,expiry)] if q]
+                if option_enabled and packet.get('odme_live'):
+                    all_quotes=[]
+                    for strike in _sb_live_option_strikes(packet):
+                        for opt in ('CE','PE'):
+                            q=_sb_entry_quote(packet,opt,strike,expiry)
+                            if q:all_quotes.append({k:v for k,v in q.items() if k not in ('quote_recorded_at','source','expiry')})
+                    summary['current_option_quotes_source']='SAME_SCAN_ANGEL_CHAIN'
+                    summary['current_option_quotes_expiry']=expiry
+                    if len(json.dumps(all_quotes,separators=(',',':')))<18000:
+                        summary['current_option_quotes']=all_quotes
+                        summary['option_buy_data_status']='GREEKS_PRESENT_VERIFY_EACH_CONTRACT' if all_quotes and all('delta' in q for q in all_quotes) else 'MISSING_DELTA_FOR_SOME_OR_ALL_CONTRACTS_NO_UNVERIFIED_BUY_RR'
+                    else:summary['option_buy_data_status']='CHAIN_EVIDENCE_TOO_LARGE_FOR_RECEIPT_NO_COMPLETE_BUY_COMPARISON'
                 row=_gpt_build_row(packet,rulebook_version=RULEBOOK_VERSION,edge=edge,
                     edge_live=_edge_live_ok(packet),odme_summary=summary,
                     assessment=_sb_odme_assessment(packet) if option_enabled else {},
@@ -4434,7 +4475,10 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
             except Exception as exc:
                 st.caption('Ask GPT handoff unavailable ('+type(exc).__name__+'). Existing app analysis is unaffected; scan again to retry.')
                 return
-        url=escape(_gpt_url(packet['_gpt_prompt']),quote=True)
+        prompt=packet['_gpt_prompt']
+        if packet.get('_sb_live_manual_renko'):
+            prompt+=f" | Manual Renko: {packet['_sb_live_manual_renko']} | Underlying Renko SL: {packet.get('_sb_live_manual_sl') or 'not applicable'} | Observation UTC: {packet.get('_sb_live_manual_at')} | Get Commentary under locked rules."
+        url=escape(_gpt_url(prompt),quote=True)
         st.markdown(f'<a href="{url}" target="_blank" rel="noopener noreferrer" '
                     'style="display:block;text-align:center;background:#1677e8;color:white;'
                     'padding:.65rem;border-radius:.5rem;font-weight:600;text-decoration:none;">Ask GPT</a>',
@@ -4442,7 +4486,7 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
         if packet.get('_gpt_receipt_status')!='READY':
             st.caption('Review only: live data or ODME not verified.')
         with st.expander('Copy prompt if ChatGPT does not prefill',expanded=False):
-            st.code(packet['_gpt_prompt'],language=None)
+            st.code(prompt,language=None)
 
 
 def render_public_superbrain() -> None:
@@ -4511,6 +4555,7 @@ def render_public_superbrain() -> None:
     if not packet or str(packet.get("instrument"))!=instrument:return
     packet['_gpt_entry_reference']=[]
     packet['_gpt_campaign_reference']=[]
+    _sb_render_current_renko(packet)
     option_enabled = bool((packet.get('mapping') or {}).get('odme_scan_enabled'))
     if packet.get('_scan_failed'):
         st.error('Previous scan shown for historical reference only; the latest refresh failed. '
@@ -4556,38 +4601,11 @@ def render_public_superbrain() -> None:
         for trade in active:
             setup=_sb_setup_for_trade(store,trade,packet)
             st.write(f"**{trade.get('trade_id') or 'Campaign'} · {_sb_exposure_text(trade)}**")
-            if not healthy:
-                st.info('**PAUSED — NOT A LIVE MANAGEMENT CALL.** Campaign remains recorded. Reassess HOLD / ROLL IN / ROLL OUT / EXIT after the market reopens and a fresh EDGE scan arrives.')
-                continue
-            md=_sb_json(trade.get("metadata_json", ""))
-            if not md.get("locked_protection"):
-                st.warning("No locked protective levels. Confirm the current available barriers before automatic exits.")
-                legs=[x for x in _sb_active_leg_rows(trade) if str(x['leg'].get('side') or '').upper()=='SELL' and
-                      str(x['leg'].get('option_type') or '').upper() in {'CE','PE'}]
-                if len(legs)==1 and _edge_live_ok(packet) and packet.get('odme_live') and lm.get('level_rank_reliable'):
-                    leg=legs[0]['leg'];op=str(leg.get('option_type') or '').upper();sp=_sb_num(leg.get('strike'))
-                    ladder=(lm.get('below') if op=='PE' else lm.get('above')) or []
-                    if ladder and sp is not None:
-                        lock=_sb_lock_actual_protection(ladder,op,sp,
-                            datetime.now(timezone.utc).isoformat(),ctx.get('exec_tf'))
-                        if lock:
-                            with st.expander('Confirm protection map for existing campaign'):
-                                st.write(' · '.join(f"L{i}: {_sb_fmt_level(g['far'])}" for i,g in enumerate(ladder[:3],1)))
-                                st.caption('Lock these actual protective barriers for this leg until a confirmed roll.')
-                                if st.button('I confirm — lock these campaign levels',key=f"lock_old_{trade.get('trade_id')}"):
-                                    md['locked_protection']=lock
-                                    md['management_revision']=int(md.get('management_revision') or 0)+1
-                                    updated=dict(trade)
-                                    updated['metadata_json']=json.dumps(md,default=str,separators=(',',':'))
-                                    updated['updated_at']=datetime.now(timezone.utc).isoformat()
-                                    store.upsert_superbrain_trade(updated)
-                                    packet['_gpt_campaign_changed'] = True
-                                    st.session_state.public_superbrain_last = packet
-                                    st.success('Protection levels recorded. Reopen/scan to apply the new lock.')
-                                    st.rerun()
-            decisions=_edge_manage_trade(packet,trade)
+            _sb_render_campaign_plan(store,packet,trade)
+            if not healthy:st.info('**PAUSED — NOT A LIVE MANAGEMENT CALL.** Record actual executed adjustments if needed; reassess after a fresh live scan.')
+            decisions=_edge_manage_trade(packet,trade) if healthy else [{'action':'REVIEW','reason':'PAUSED — no verified live EDGE.'}]
             if not decisions:
-                st.warning('**REVIEW** — This exposure is not a managed short CE/PE. Record adjustments manually; no automated protective-level verdict is available.')
+                st.warning('**REVIEW** — No verified underlying campaign plan. Reconcile actual trade type, SL and target; legacy protection is retained where recorded.')
             for d in decisions:
                 readout=_sb_campaign_plain_language(trade,d,bias_result,packet)
                 packet['_gpt_campaign_reference'].append({'trade_id':trade.get('trade_id'),'decision':d,'display':readout})
@@ -4604,8 +4622,9 @@ def render_public_superbrain() -> None:
                 if readout['reason']:st.caption('Why: '+readout['reason'])
             with st.expander("Record management action",expanded=False):
                 _sb_render_management_confirmation(store,packet,trade,setup,analysis,final_decisions=decisions,companion_action=None)
+    if healthy:_sb_show_directional_review(packet)
     if pending:
-        st.markdown("### New entry")
+        st.markdown("### Renko AURORA")
         active_setup_ids={str(_sb_json(t.get('metadata_json','')).get('parent_setup_id') or '') for t in active}
         active_candidates = [s for s in pending if
                              str(s.get('status') or '').upper() == 'PENDING_ENTRY' and
@@ -4639,9 +4658,10 @@ def render_public_superbrain() -> None:
                       'Supply defence' if side == 'SUPPLY' else 'FP setup')
             identity = f"{branch} {zone} · SELL {opt}"
             if ready:
-                st.success(f"**{identity} — CONDITIONAL ENTRY READY** · Confirm matching Renko AURORA:")
+                st.info(f"**{identity} — strike candidate only** · Confirm trade type, direction, SL, target and all current gates via Ask GPT.")
+                _sb_show_structural_candidate(matrix.get("structural_context") or {})
                 for choice in ready:
-                    st.write(f"**{' / '.join(choice['auroras'])} → SELL {_sb_fmt_level(choice['strike'])} {opt} · L{choice['rank']}**")
+                    st.write(f"**{' / '.join(choice['auroras'])} → candidate SELL {_sb_fmt_level(choice['strike'])} {opt} · L{choice['rank']}**")
             else:
                 # Avoid repeating the missing rank in warnings (including L3).
                 status=str(matrix.get('status') or 'WAIT').upper()
@@ -4663,7 +4683,7 @@ def render_public_superbrain() -> None:
             st.info('**WAIT — No fresh EDGE FP defence or break qualifies for entry.** '
                     'Older zones and completed defence reactions remain in the market story, not offered as live setups.')
     elif not active:
-        st.info("**WAIT** — No new EDGE FP entry setup.")
+        st.info("No fresh FP setup. A verified surviving structural thesis or same-direction tactical journey may still qualify; Ask GPT for independent current assessment.")
     with st.expander("View ODME levels and full structural map",expanded=False):
         summary=_sb_level_map_summary(lm)
         if summary:st.caption(summary)
