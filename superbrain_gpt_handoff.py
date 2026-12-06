@@ -7,7 +7,9 @@ import re
 from datetime import date, datetime, timezone
 from urllib.parse import urlencode
 
-VERSION = 'SB_GPT_COMMENTARY_20261124_V1'
+VERSION = 'SB_GPT_COMMENTARY_20261206_V1'
+POLICY = 'SB_JOURNEY_20261206_V1'
+CORE = 'SB_EDGE_ODME_20261022_V2'
 TAB = 'SB_GPT_SCAN'
 HEADERS = ['scan_id','instrument','completed_at_utc','rulebook_version','commentary_version',
            'expiry','edge_live','odme_live','odme_scan_at_utc','status','edge_context_json',
@@ -48,6 +50,10 @@ def build_row(packet, *, rulebook_version, edge, edge_live, odme_summary, assess
     """
     if packet.get('_scan_failed') or not packet.get('_gpt_scan_id') or not packet.get('_gpt_completed_at'):
         raise ValueError('No successful scan receipt.')
+    if rulebook_version!=POLICY or context.get('effective_rulebook_version')!=POLICY or context.get('core_compatibility_version')!=CORE:
+        raise ValueError('Wrong effective or compatibility policy version.')
+    if str(context.get('trend') or '').upper() not in {'BULLISH','BEARISH','SIDEWAYS'} or not context.get('trend_observed_at') or not str(context.get('trend_tf') or '') or str(context.get('trend_tf'))!=str(edge.get('exec_tf') or ''):
+        raise ValueError('Trend must match exact execution timeframe.')
     symbol=str(packet.get('instrument') or '').strip().upper()
     if not re.fullmatch(r'[A-Z0-9_:-]+',symbol):
         raise ValueError('Invalid instrument')
@@ -95,17 +101,14 @@ def build_row(packet, *, rulebook_version, edge, edge_live, odme_summary, assess
 
 def prompt_for(row):
     scan_id,symbol,completed,rulebook,protocol,expiry,edge_live,odme_live,odme_at,status=row[:10]
-    return (f'SuperBrain scan {symbol}. Exact app scan ID: {scan_id}; completed UTC: {completed}; '
-            f'expiry: {expiry or "EDGE-only"}; ODME scan UTC: {odme_at or "not verified"}; '
-            f'rulebook: {rulebook}; commentary protocol: {protocol}; receipt: {status}. '
-            'Read ODME_Angel_Memory SUPERBRAIN_RULES and SB_RULE_METADATA (all GPT_* rules), '
-            'match this exact SB_GPT_SCAN receipt, verify latest EDGE/expiry/campaigns and data freshness, '
-            'retrieve relevant historical tapes and Level 2 alerts, then independently analyse in the exact '
-            'locked GPT_FORMAT headings. Review Active campaigns first using confirmed underlying SL/target. '
-            'Only Structural and Tactical; prefer eligible Structural, avoid opposing Tactical while structural thesis or campaign lives. '
-            'App strike matrix is evidence only; apply independent entry gates and ask for current manual Renko when required. '
-            'Never save new rank maps; no invented quotes or Greeks. If stale or superseded, request a fresh app scan. '
-            'Do not trigger a new scan or place orders.')
+    ctx=json.loads(row[15])
+    return (f'SuperBrain journey scan {symbol}. Exact app receipt ID: {scan_id}; market scan {ctx.get("market_scan_id")}; completed UTC: {completed}; '
+            f'expiry: {expiry or "EDGE-only"}; ODME scan UTC: {odme_at or "not verified"}; effective rulebook: {rulebook}; commentary protocol: {protocol}; receipt: {status}. '
+            f'MyStructure Trend: {ctx.get("trend")}; EDGE execution TF: {ctx.get("trend_tf")}m; observation UTC: {ctx.get("trend_observed_at")}. '
+            'Read current ODME_Angel_Memory SUPERBRAIN_RULES and SB_RULE_METADATA; verify effective policy S34 and core compatibility S2, exact SB_GPT_SCAN receipt, latest required-TF EDGE, ODME freshness if applicable, actual SB_EXECUTION_LEDGER and legacy campaigns. '
+            'Review exposure first; independently judge both FP destinations, travel and expected reaction, rate each LOW/MODERATE/HIGH, use exact locked Structural Bias / Most Likely / Alternate Route / Why This View / ODME / Event Risk / Action headings. Explain current ODME positioning, POC/value area/walls where material, expansion and hedge risk; EDGE-only ODME not applicable. Retrieve and explain verified current relevant news/events and forthcoming catalysts as before; if not verified say so. '
+            'Structural cash/futures only via user-managed Renko; do not request Renko state or SL for journey commentary. Covered L1/L2 hedges only with actual average, coverage and adverse expansion gates. Optional strict-SL Scalper only under GPT_SCALPING. '
+            'App is evidence reference, not forecast authority. No standalone options, tactical Renko, invented prices, auto scans, orders or recording unless explicitly requested.')
 
 
 def publish(store,row):

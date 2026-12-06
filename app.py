@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional, List
 
 import pandas as pd
 import superbrain_campaign_plan as _cp
+import superbrain_journey_policy as _sj
 import streamlit as st
 
 from angel_connector import AngelConnector, AngelDataError, AngelSessionError, load_angel_credentials
@@ -37,27 +38,27 @@ from superbrain_intelligence_history import (
     read_odme_snapshot_history, interpret_historical_context, formulate_market_outlook,
 )
 
-RULEBOOK_VERSION = "SB_EDGE_ODME_20261022_V2"
+# The old core constant remains the producer/EDGE policy compatibility contract.
+# The new effective trading/commentary rulebook is a distinct verified version.
+CORE_RULEBOOK_VERSION = _sj.CORE_VERSION
+RULEBOOK_VERSION = _sj.VERSION
 
 
 def _sb_rulebook_gate(store: Any) -> Dict[str, Any]:
-    """Fail closed on stale/unreadable active rulebook; never silently reuse legacy rows."""
-    if _edge_policy_version != RULEBOOK_VERSION:
-        return {'ok': False, 'reason': 'App and EDGE policy versions differ; both Python files must be deployed together.'}
+    """Fail closed on old app policy, missing live policy, or metadata mismatch."""
+    if _edge_policy_version != CORE_RULEBOOK_VERSION:
+        return {'ok':False,'reason':'Existing EDGE producer compatibility version differs.'}
     try:
-        # One API read instead of worksheet metadata + two separate acell calls.
-        # Explicitly verify both cells; missing values fail closed.
-        response = store.sheet.values_get("'SUPERBRAIN_RULES'!R2:S2")
-        values = response.get('values') or []
-        cells = values[0] if values else []
-        state = str(cells[0] if len(cells) > 0 else '').strip().upper()
-        version = str(cells[1] if len(cells) > 1 else '').strip()
-        policy_rows = store.sheet.values_get("'SUPERBRAIN_RULES'!L41:L42").get('values') or []
-        policy_ok = len(policy_rows)==2 and all(_cp.POLICY in str(r[0]) and 'GPT_TWO_TRADE_TYPES_20261204_V1' in str(r[0]) and 'GPT_ACTIVE_STRUCTURAL_THESIS_PRIORITY_20261204_V1' in str(r[0]) for r in policy_rows if r) and all(policy_rows)
-        return {'ok': bool(version == RULEBOOK_VERSION and state == 'LOCKED' and policy_ok),
-                'version': version, 'state': state, 'reason': '' if policy_ok else 'Current campaign policy markers missing; verify Sheet before proceeding.'}
+        core=store.sheet.values_get("'SUPERBRAIN_RULES'!R2:S2").get('values') or []
+        policy=store.sheet.values_get("'SUPERBRAIN_RULES'!R34:S50").get('values') or []
+        meta=store.sheet.values_get("'SB_RULE_METADATA'!H34:I50").get('values') or []
+        markers=store.sheet.values_get("'SUPERBRAIN_RULES'!L34:L42").get('values') or []
+        ok=(core==[['LOCKED',CORE_RULEBOOK_VERSION]] and len(policy)==17 and all(r==['LOCKED',RULEBOOK_VERSION] for r in policy)
+            and len(meta)==17 and all(r==[RULEBOOK_VERSION,'LOCKED'] for r in meta)
+            and len(markers)==9 and all(r and RULEBOOK_VERSION in str(r[0]) for r in markers))
+        return {'ok':ok,'version':RULEBOOK_VERSION if ok else 'UNVERIFIED','state':'LOCKED' if ok else 'PAUSE','reason':'' if ok else 'Current effective journey policy or metadata not verified.'}
     except Exception as exc:
-        return {'ok': False, 'reason': 'Cannot verify current locked rulebook: ' + type(exc).__name__}
+        return {'ok':False,'reason':'Cannot verify current locked rulebook: '+type(exc).__name__}
 
 
 st.set_page_config(page_title="ODME Angel", layout="wide")
@@ -4398,6 +4399,9 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
     """Optional GPT handoff; never modifies trading policy, alerts or campaign records."""
     from html import escape
     with slot.container():
+        if not packet.get('_sb_trend'):
+            st.caption('Select current MyStructure Trend on the execution timeframe to enable Ask GPT.')
+            return
         if packet.get('_scan_failed') or not packet.get('_gpt_scan_id'):
             st.caption('Ask GPT: scan again to prepare a verified handoff.')
             return
@@ -4446,6 +4450,9 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                 for rec in packet.get('_gpt_campaign_reference') or []:
                     d=rec.get('decision') or {}
                     if d.get('target') is not None:pairs.add((d.get('option_type'),d.get('target')))
+                for entry in packet.get('_gpt_entry_reference') or []:
+                    candidate=entry.get('hedge_candidate') or {}
+                    if candidate.get('status')=='CANDIDATE':pairs.add((candidate.get('option_type'),candidate.get('strike')))
                 summary['verified_quotes']=[q for opt,strike in sorted(pairs,key=str)
                     if opt in {'CE','PE'} and strike is not None
                     for q in [_sb_entry_quote(packet,opt,strike,expiry)] if q]
@@ -4459,16 +4466,20 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                     summary['current_option_quotes_expiry']=expiry
                     if len(json.dumps(all_quotes,separators=(',',':')))<18000:
                         summary['current_option_quotes']=all_quotes
-                        summary['option_buy_data_status']='GREEKS_PRESENT_VERIFY_EACH_CONTRACT' if all_quotes and all('delta' in q for q in all_quotes) else 'MISSING_DELTA_FOR_SOME_OR_ALL_CONTRACTS_NO_UNVERIFIED_BUY_RR'
-                    else:summary['option_buy_data_status']='CHAIN_EVIDENCE_TOO_LARGE_FOR_RECEIPT_NO_COMPLETE_BUY_COMPARISON'
+                        summary['hedge_quote_status']='SAME_SCAN_QUOTES_VERIFY_EXACT_CONTRACT'
+                    else:summary['hedge_quote_status']='CHAIN_EVIDENCE_TOO_LARGE_USE_EXACT_VERIFIED_QUOTES_ONLY'
                 row=_gpt_build_row(packet,rulebook_version=RULEBOOK_VERSION,edge=edge,
                     edge_live=_edge_live_ok(packet),odme_summary=summary,
-                    assessment=_sb_odme_assessment(packet) if option_enabled else {},
-                    level_map=_sb_combined_level_ladder(packet,packet.get('analysis') or {}) if option_enabled else {},
+                    assessment=_sj_current_assessment(packet) if option_enabled and _sj_verified_odme(packet) else {},
+                    level_map=_sb_combined_level_ladder(_sj_exact_odme_packet(packet),packet.get('analysis') or {}) if option_enabled and _sj_verified_odme(packet) else {},
                     entries=packet.get('_gpt_entry_reference') or [],
                     campaigns={'trades':active,'app_management':packet.get('_gpt_campaign_reference') or []},
                     context={'session':session_status(str(packet.get('instrument') or '')),
-                             'outlook_reference':outlook_ref},
+                             'outlook_reference':outlook_ref,'journey_reference':packet.get('_sj_forecast') or {},
+                             'trend':packet.get('_sb_trend'),'trend_tf':packet.get('_sb_trend_tf'),
+                             'trend_observed_at':packet.get('_sb_trend_at'),'market_scan_id':packet.get('_sj_market_scan_id'),
+                             'core_compatibility_version':CORE_RULEBOOK_VERSION,'effective_rulebook_version':RULEBOOK_VERSION,
+                             'execution_ledger':packet.get('_sj_ledger') or {}},
                     strikes=_sb_live_option_strikes(packet) if option_enabled else [])
                 packet['_gpt_prompt']=_gpt_publish(store,row)
                 packet['_gpt_receipt_status']=row[9]
@@ -4476,8 +4487,6 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                 st.caption('Ask GPT handoff unavailable ('+type(exc).__name__+'). Existing app analysis is unaffected; scan again to retry.')
                 return
         prompt=packet['_gpt_prompt']
-        if packet.get('_sb_live_manual_renko'):
-            prompt+=f" | Manual Renko: {packet['_sb_live_manual_renko']} | Underlying Renko SL: {packet.get('_sb_live_manual_sl') or 'not applicable'} | Observation UTC: {packet.get('_sb_live_manual_at')} | Get Commentary under locked rules."
         url=escape(_gpt_url(prompt),quote=True)
         st.markdown(f'<a href="{url}" target="_blank" rel="noopener noreferrer" '
                     'style="display:block;text-align:center;background:#1677e8;color:white;'
@@ -4487,6 +4496,288 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
             st.caption('Review only: live data or ODME not verified.')
         with st.expander('Copy prompt if ChatGPT does not prefill',expanded=False):
             st.code(prompt,language=None)
+
+
+def _sj_verified_odme(packet):
+    """Same completeness checks as immutable SB_GPT_SCAN handoff."""
+    import re
+    try:
+        mapping=packet.get('mapping') or {};out=packet.get('odme_outcome') or {};meta=out.get('meta') or {};live=out.get('result') or {}
+        unfetched=re.search(r'\bunfetched=(\d+)\b',str(meta.get('notes') or ''))
+        return bool(mapping.get('odme_scan_enabled') and packet.get('odme_live') and meta.get('ts') and mapping.get('selected_expiry')
+                    and str(meta.get('expiry') or '')==str(mapping.get('selected_expiry') or '')
+                    and str(meta.get('instrument') or '').upper()==str(packet.get('instrument') or '').upper()
+                    and int(out.get('usable') or 0)>=10 and int(out.get('contracts') or 0)>0 and float(out.get('future_ltp') or 0)>0
+                    and unfetched and int(unfetched.group(1))==0 and not live.get('error') and _sb_live_option_strikes(packet))
+    except Exception:return False
+
+
+def _sj_exact_odme_packet(packet):
+    """Same scan only, with no historical ODME display fallback."""
+    clean=dict(packet)
+    clean['latest_odme']={}
+    clean['memory']={}
+    return clean
+
+
+def _sj_current_assessment(packet):
+    exact=_sj_exact_odme_packet(packet)
+    raw=_sb_odme_data(exact);a=_sb_odme_assessment(exact)
+    scores=raw.get('scores') if isinstance(raw.get('scores'),dict) else {}
+    v=scores.get('Expansion',raw.get('expansion_score'))
+    if _sb_num(v) is None:
+        a['expansion_risk']='UNKNOWN';a['expansion_direction']='UNKNOWN'
+    return a
+
+
+def _sj_render_odme_section(packet,view,verified,enabled):
+    st.markdown('### ODME')
+    if not enabled:
+        st.caption('EDGE-only — ODME not applicable.')
+        return
+    if not verified:
+        st.warning('Fresh matching ODME not verified — no hedge, roll or ODME-enabled scalp suggestion.')
+        return
+    exact=_sj_exact_odme_packet(packet)
+    odme=_sb_odme_data(exact);a=_sj_current_assessment(packet)
+    st.write(f"**{a.get('direction','UNKNOWN')} · {a.get('strength','NONE')} support · {a.get('control_quality','UNKNOWN')} control**")
+    st.write(f"Expansion: **{a.get('expansion_direction','UNKNOWN')} · {a.get('expansion_risk','UNKNOWN')}**")
+    bits=[]
+    for label,keys in [('POC',('option_poc','poc')),('CE wall',('active_ce_wall','ce_wall')),('PE wall',('active_pe_wall','pe_wall'))]:
+        v=_sb_first(odme,*keys)
+        if _sb_num(v) is not None:bits.append(f'{label} {_sb_fmt_level(v)}')
+    lo=_sb_first(odme,'value_area_low');hi=_sb_first(odme,'value_area_high')
+    if _sb_num(lo) is not None and _sb_num(hi) is not None:bits.append(f'Value area {_sb_fmt_level(lo)}–{_sb_fmt_level(hi)}')
+    if bits:st.caption('  |  '.join(bits))
+    d=view['primary'].get('direction');op=_sj.direction(a.get('direction'));exp=_sj.direction(a.get('expansion_direction'))
+    if d and op:st.write('Positioning supports the primary FP route.' if op==d else 'Positioning opposes the primary FP route and supports the alternate direction.')
+    elif d:st.write('Positioning gives no verified directional support to either route.')
+    if exp and a.get('expansion_risk') in {'HIGH','ELEVATED'}:
+        st.caption(('Upside' if exp=='LONG' else 'Downside')+' expansion: '+('supports' if exp==d else 'challenges')+' the primary route; adverse to sold '+('CE.' if exp=='LONG' else 'PE.'))
+    commentary=str(_sb_first(odme,'commentary') or '')
+    for name in ('ODME Verdict','What Changed','Positioning','Walls','Risk Note'):
+        line=_sb_comment_section(commentary,name)
+        if line:st.write(f'**{name}:** {line}')
+    # The previous ODME standalone expression/CE/PE action text is deliberately
+    # not rendered: hedge permission is determined separately from this read.
+    with st.expander('L1/L2 level reference',expanded=False):
+        lm=_sb_combined_level_ladder(exact,packet.get('analysis') or {})
+        for side,k in [('Above','above'),('Below','below')]:
+            parts=[f"L{i} {_sb_fmt_level(g.get('far'))}" for i,g in enumerate((lm.get(k) or [])[:2],1)]
+            st.caption(side+': '+(' · '.join(parts) if parts else 'unavailable'))
+        if not lm.get('level_rank_reliable'):st.caption('Rank map unverified; no hedge candidate.')
+
+
+def _sj_render_trend(packet,ctx):
+    """Single selection. Never reuse the previous scan's Trend; no confirm button."""
+    if not packet.get('_sj_market_scan_id'):packet['_sj_market_scan_id']=str(packet.get('_gpt_scan_id') or '')
+    tf=str(ctx.get('exec_tf') or '')
+    value=st.selectbox('Trend', ['Select Trend','Bullish','Bearish','Sideways'], key='sj_trend:'+packet['_sj_market_scan_id']+':'+tf,
+                       help='Read MyStructure on the same EDGE execution timeframe shown below.')
+    st.caption(f'MyStructure · EDGE execution TF: {tf or "unverified"}m')
+    selected=value.upper() if value.upper() in _sj.TRENDS and tf else None
+    prev=packet.get('_sb_trend')
+    if selected!=prev or (selected and packet.get('_sb_trend_tf')!=tf):
+        # A published receipt is immutable. A changed Trend gets a new receipt ID
+        # but NEVER a new market scan completion timestamp or longer expiry.
+        if packet.get('_gpt_prompt') or packet.get('_sj_published_once'):
+            packet['_gpt_scan_id']=uuid.uuid4().hex
+        packet.pop('_gpt_prompt',None);packet.pop('_gpt_receipt_status',None)
+        packet['_sb_trend']=selected;packet['_sb_trend_tf']=tf if selected else None
+        packet['_sb_trend_at']=datetime.now(timezone.utc).isoformat() if selected else None
+    return selected
+
+
+def _sj_execution_ledger(store,packet):
+    if '_sj_ledger' not in packet:
+        try:
+            values=store.sheet.values_get("'SB_EXECUTION_LEDGER'!A1:W").get('values') or []
+            packet['_sj_ledger']=_sj.ledger_summary(values,packet.get('instrument'))
+        except Exception as exc:
+            packet['_sj_ledger']={'ok':False,'error':'Execution ledger unavailable: '+type(exc).__name__,'legs':[],'totals':[]}
+    return packet['_sj_ledger']
+
+
+def _sj_render_route(title,route):
+    st.markdown('**'+title+'**')
+    z=route.get('destination')
+    if not z:
+        st.write('Destination not verified · LOW conviction. No invented FP.')
+        return
+    st.write(_sj.fmt_zone(z))
+    st.caption(f"Arrival: {route['conviction']} · Travel: {route['travel']} · On arrival: {route['reaction']} ({route['reaction_conviction']})")
+
+
+def _sj_management(packet,ctx,view,ledger,legacy,healthy,odme_verified):
+    """Risk first, never treat an unlinked sold option as covered; no automatic trade/roll."""
+    records=[];notes=[];action=view['action'];scalp=view.get('scalp');primary=view['primary'];ev=view.get('latest_event') or {};event_direction=_sj.event_direction(ev) if ev else ''
+    open_legs=[l for l in ledger.get('legs',[]) if l.get('quantity')]
+    structural=[l for l in open_legs if l['category']=='STRUCTURAL'];hedges=[l for l in open_legs if l['category']=='HEDGE'];scalps=[l for l in open_legs if l['category']=='SCALP']
+    if not ledger.get('ok'):
+        action='REVIEW — reconcile actual execution ledger before new exposure or hedge.';scalp=None;notes.append(ledger.get('error','Ledger not verified.'))
+    if legacy:
+        scalp=None
+        for trade in legacy:
+            # Preserve old plan protection; never propose a new legacy L3/standalone option.
+            reason='Legacy campaign — recorded protections retained; reconcile actual exposure before any new hedge or reclassification.'
+            dec={'action':'REVIEW','reason':reason}
+            if healthy and _cp.read_plan(trade):
+                try:
+                    old=_sb_plan_decision(packet,trade)
+                    if str(old.get('action','')).upper()!='HOLD':dec=old
+                except Exception:pass
+            if healthy and odme_verified:
+                for item in _sb_active_leg_rows(trade):
+                    leg=item['leg'];opt=str(leg.get('option_type') or '').upper()
+                    same=str(leg.get('expiry') or '').upper().replace(' ','')==str((packet.get('mapping') or {}).get('selected_expiry') or '').upper().replace(' ','')
+                    if opt in {'CE','PE'} and str(leg.get('side') or '').upper()=='SELL' and same and _edge_adverse_expansion(_sj_current_assessment(packet),opt):
+                        dec={'action':'EXIT REVIEW','reason':'Current adverse expansion against legacy sold option; review actual exposure urgently. No new standalone roll.'}
+            records.append({'trade_id':trade.get('trade_id'),'decision':dec})
+            notes.append(f"Legacy {trade.get('trade_id')} · {_sb_exposure_text(trade)} — {dec.get('action')}: {dec.get('reason')}")
+        action='REVIEW EXISTING CAMPAIGNS FIRST — no automatic new exposure or legacy roll.'
+    if not healthy:return 'WAIT — no verified live EDGE/receipt; manage actual stops with broker.',notes,None,records
+    if not ledger.get('ok'):return action,notes,None,records
+    # Keep scalps separate; open scalps are user-managed with their own strict SL.
+    if scalps:
+        notes.append('Existing scalp exposure: user manages strict SL and actual close; no duplicate scalp suggestion.')
+        scalp=None
+    for h in hedges:
+        if not any(l['campaign_id']==h['campaign_id'] for l in structural):
+            notes.append(f"Hedge {h['leg_id']} has no recorded retained underlying — urgent coverage reconciliation/close.")
+            action='REVIEW / CLOSE UNCOVERED HEDGE';scalp=None
+    if structural:
+        by_campaign={}
+        for l in structural:by_campaign.setdefault(l['campaign_id'],[]).append(l)
+        if len(by_campaign)>1:notes.append('Multiple campaigns: assess each; no opposing new structural exposure.')
+        for cid,ls in by_campaign.items():
+            if len(ls)!=1:
+                notes.append(f'{cid}: multiple underlying legs/contract bases; exact coverage and average require reconciliation.')
+                action='REVIEW — reconcile underlying legs';scalp=None;continue
+            l=ls[0];direct='LONG' if l['quantity']>0 else 'SHORT';expected='CE' if direct=='LONG' else 'PE';related=[h for h in hedges if h['campaign_id']==cid]
+            q=abs(l['quantity'])*l['multiplier'];hedged=sum(abs(h['quantity'])*h['multiplier'] for h in related if h['contract_type']==expected and h['quantity']<0)
+            if any(h['contract_type']!=expected or h['quantity']>=0 or h['currency']!=l['currency'] for h in related) or hedged>q+1e-9:
+                action='REVIEW / REDUCE HEDGE — coverage conflict';scalp=None;notes.append(f'{cid}: recorded hedge exceeds or conflicts with underlying. Close/resize before underlying reduction.');continue
+            if view.get('trend') in {'BULLISH','BEARISH'} and _sj.direction(view['trend'])!=direct:
+                action='REVIEW / REDUCE — structural control reversed; user manages Renko SL';scalp=None
+            elif primary.get('direction')!=direct and ev and event_direction!=direct:
+                opposing_defence=ev.get('event_type')=='DEFENCE_CONFIRMED' and ev.get('side')==('SUPPLY' if direct=='LONG' else 'DEMAND')
+                supporting_break=ev.get('event_type')=='RUN_CONFIRMED' and ev.get('side')==('DEMAND' if direct=='LONG' else 'SUPPLY')
+                if opposing_defence or supporting_break or related:
+                    action=('REDUCE / REVIEW HEDGE — opposing FP defended' if opposing_defence else 'PAUSE / REVIEW HEDGE — supporting FP broke' if supporting_break else 'HOLD / REVIEW EXISTING HEDGE — adverse travel');scalp=None
+                    if not odme_verified:
+                        notes.append(f'{cid}: no verified fresh matching ODME; no new hedge or roll.')
+                    else:
+                        assessment=_sj_current_assessment(packet);ladder=_sb_combined_level_ladder(_sj_exact_odme_packet(packet),packet.get('analysis') or {});expiry=str((packet.get('mapping') or {}).get('selected_expiry') or '')
+                        candidate=_sj.hedge_candidate(expected,l['average'],(ctx.get('row') or {}).get('exec_of'),assessment,ladder,_sb_live_option_strikes(packet),lambda opt,k:_sb_entry_quote(packet,opt,k,expiry))
+                        if candidate['status']=='CANDIDATE':
+                            text=f"{cid}: L{candidate['rank']} SELL {candidate['strike']:g} {expected} · {expiry} · quote {candidate['quote']['premium']:g} · underlying avg {l['average']:g}."
+                            if related:
+                                for h in related:
+                                    k=h['strike'];new=candidate['strike']
+                                    if k==new:notes.append(text+' Existing strike matches current candidate; no automatic roll.');continue
+                                    outward=new>k if expected=='CE' else new<k
+                                    old_quote=_sb_entry_quote(packet,expected,k,h['expiry'])
+                                    same=str(h['expiry']).upper().replace(' ','')==expiry.upper().replace(' ','')
+                                    bid=candidate['quote'].get('bid');ask=old_quote.get('ask') if old_quote else None
+                                    credit=(float(bid)-float(ask)) if bid is not None and ask is not None and same else None
+                                    if outward and same:notes.append(text+' ROLL OUT candidate — verify actual risk, compatible contract and cost; no automatic roll.')
+                                    elif not outward and credit is not None and credit>0:notes.append(text+f' ROLL IN review only: gross executable credit {credit:g}; positive net after costs must be verified.')
+                                    else:notes.append(text+' No eligible inward roll: same-expiry executable positive net credit not verified.')
+                            elif hedged<q:notes.append(text+' Conditional candidate only against remaining compatible quantity; verify contract multiplier/expiry, settlement, margin and coverage after user reduction.')
+                            packet['_gpt_entry_reference'].append({'campaign_id':cid,'hedge_candidate':candidate})
+                        else:notes.append(f'{cid}: {candidate["status"]} hedge — {candidate["reason"]}')
+                else:action='HOLD / PAUSE — adverse route; user manages Renko SL';scalp=None
+            elif related and ev and event_direction==direct and ev.get('event_type') in {'DEFENCE_CONFIRMED','RECLAIM_CONFIRMED','RUN_CONFIRMED'}:
+                action='REVIEW HEDGE CLOSE / RESUME — favourable FP reaction; user checks Renko';scalp=None
+            elif primary.get('direction')==direct:
+                if not action.startswith('BUILD'):action='HOLD — user trails Renko protection; no forced addition'
+            else:action='HOLD / PAUSE — route unresolved; no forced accumulation';scalp=None
+            if scalp and scalp!=direct:scalp=None
+            # Adverse expansion / ITM of average / wrong expiry always reviewed, even absent new FP event.
+            for h in related:
+                avg=l['average'];strike=h['strike'];opt=h['contract_type'];same=str(h['expiry']).upper().replace(' ','')==str((packet.get('mapping') or {}).get('selected_expiry') or '').upper().replace(' ','')
+                if strike is None or avg is None or (strike<avg if opt=='CE' else strike>avg):
+                    notes.append(f'{h["leg_id"]}: strike ITM versus recorded underlying average — review close/outward replacement only if all new gates qualify.');action='REVIEW HEDGE RISK';scalp=None
+                if not odme_verified or not same:notes.append(f'{h["leg_id"]}: current matching ODME not verified; no new or replacement sold leg.');scalp=None
+                elif _sj_current_assessment(packet).get('expansion_risk')=='UNKNOWN':
+                    notes.append(f'{h["leg_id"]}: current expansion severity is unverified; review existing hedge risk, no new/roll.');action='REVIEW HEDGE RISK';scalp=None
+                elif _edge_adverse_expansion(_sj_current_assessment(packet),opt):
+                    notes.append(f'{h["leg_id"]}: adverse HIGH/ELEVATED expansion — close/reduce review; no replacement while gate fails.');action='REVIEW / CLOSE ADVERSE HEDGE';scalp=None
+        if legacy:action='REVIEW EXISTING CAMPAIGNS FIRST — preserve legacy protections and resolve current exposure.';scalp=None
+    if any(not any(l['campaign_id']==h['campaign_id'] for l in structural) for h in hedges):
+        action='REVIEW / CLOSE UNCOVERED HEDGE';scalp=None
+    if len({1 if l['quantity']>0 else -1 for l in structural})>1:
+        action='REVIEW — opposing recorded structural exposure; reconcile before new additions';scalp=None
+    if any('coverage conflict' in x or 'exceeds or conflicts' in x or 'multiple underlying legs' in x for x in notes):
+        action='REVIEW — reconcile hedge coverage and underlying legs';scalp=None
+    if any('adverse HIGH/ELEVATED expansion' in x for x in notes):
+        action='REVIEW / CLOSE ADVERSE HEDGE';scalp=None
+    return action,notes,scalp,records
+
+
+def _sb_render_journey_terminal(store,instrument,packet,gpt_slot):
+    ctx=_sb_authoritative_edge_context(packet);healthy=bool(_edge_live_ok(packet) and _gpt_recent(packet.get('_gpt_completed_at')) and not packet.get('_scan_failed'))
+    _sb_render_freshness(_sj_exact_odme_packet(packet))
+    trend=_sj_render_trend(packet,ctx)
+    option_enabled=bool((packet.get('mapping') or {}).get('odme_scan_enabled'));odme_verified=bool(healthy and _sj_verified_odme(packet))
+    if packet.get('_scan_failed'):st.warning('Previous scan is historical: refresh failed. No live guidance.')
+    if healthy and '_sj_tape' not in packet:
+        try:packet['_sj_tape']=read_edge_tape(store,instrument,include_fp_journey=True)
+        except Exception:packet['_sj_tape']=[]
+        try:packet['_sj_events']=read_level2_history(store,instrument,ctx.get('row') or {})
+        except Exception:packet['_sj_events']=[]
+    tape=packet.get('_sj_tape') or []
+    view=_sj.forecast(ctx,trend,_sj_current_assessment(packet) if odme_verified else {},tape,packet.get('_sj_events') or [],healthy=healthy,option_enabled=option_enabled)
+    ledger=_sj_execution_ledger(store,packet)
+    legacy=[t for t in packet.get('open_trades') or [] if str(t.get('status','ACTIVE')).upper() not in {'CLOSED','EXIT','TARGET','INVALIDATED','EXPIRED','CANCELLED'}]
+    action,notes,scalp,records=_sj_management(packet,ctx,view,ledger,legacy,healthy,odme_verified)
+    if not trend:
+        if not action.startswith(('REVIEW','EXIT','REDUCE')):action='WAIT — select current Trend'
+        scalp=None
+    if packet.get('setup_error'):
+        notes.append('Current campaign/setup source may be incomplete; no new exposure or roll authorization.')
+        if not action.startswith(('REVIEW','EXIT','REDUCE')):action='REVIEW — reconcile current campaign source'
+        scalp=None;packet['_gpt_entry_reference']=[]
+    st.markdown('### Journey')
+    st.markdown('**Structural Bias**')
+    st.write(f"{view['trend'] or 'Trend not selected'} · EDGE {ctx.get('exec_tf') or '?'}m · price {_sb_fmt_level(ctx.get('price'))}")
+    if view['origin']:st.caption('Origin candidate: '+_sj.fmt_zone(view['origin'])+'; reconcile actual survival and chronology.')
+    else:st.caption('Origin: not independently verified in current app book; review history in Ask GPT.')
+    r=view['support']
+    if r:st.caption(f"Supporting {r.get('role')} {r.get('side')} · {r.get('tf')}m · {_sb_fmt_level(r.get('low'))}–{_sb_fmt_level(r.get('high'))} · distal {_sb_fmt_level(r.get('distal'))}")
+    else:st.caption('Supporting structural boundary not verified.')
+    _sj_render_route('Most Likely',view['primary']);_sj_render_route('Alternate Route',view['alternate'])
+    st.markdown('**Why This View**');st.write(view['why']);st.caption('App evidence baseline; Ask GPT independently judges both destinations, reaction and material event risk. Conviction is qualitative, not a probability.')
+    st.markdown('**Structural execution**')
+    # Campaign risk is always computed first; only one effective action is displayed.
+    if not (legacy or any(l.get('quantity') for l in ledger.get('legs',[]))):st.info(action)
+    else:st.caption('Existing exposure takes priority; see Campaign Management below.')
+    if scalp:st.warning(f'SCALPING {scalp} — optional direction only; use user-managed Scalper with strict SL, verify actual route/risk before execution.')
+    _sj_render_odme_section(packet,view,odme_verified,option_enabled)
+    st.markdown('### Campaign Management')
+    if legacy or any(l.get('quantity') for l in ledger.get('legs',[])) or not ledger.get('ok'):st.info(action)
+    else:st.caption('No verified open new-framework exposure or active legacy campaign for this scan.')
+    for note in notes:st.write(note)
+    packet['_sj_forecast']=dict(view,action=action,scalp=scalp,management_notes=notes)
+    packet['_gpt_campaign_reference']=records
+    packet['_gpt_outlook_reference']={'label':view['trend'] or 'UNAVAILABLE','why_commentary':view['why'],'evidence_quality':view['primary']['conviction'],'journey_destinations':{'most_likely':view['primary'],'alternate':view['alternate']}}
+    with st.expander('Recorded exposure and P/L',expanded=False):
+        if not ledger.get('ok'):st.warning(ledger.get('error') or 'Ledger unverified.')
+        if not ledger.get('legs'):st.caption('No verified new-framework fills in this instrument ledger. Legacy exposures above remain separate.')
+        for l in ledger.get('legs') or []:
+            st.write(f"{l['category']} · {l['campaign_id']} / {l['leg_id']} · {l['contract_id']} · open {l['quantity']:g} {l['quantity_unit']} · avg {_sb_fmt_level(l['average'])} · realised gross {l['currency']} {l['gross']:,.2f}")
+        for p in ledger.get('totals') or []:
+            net='unknown (missing actual fees)' if p['net'] is None else f"{p['net']:,.2f}"
+            st.caption(f"{p['category']} · {p['currency']} realised gross {p['gross']:,.2f} · gross less recorded fees {net}")
+        for p in ledger.get('campaign_totals') or []:
+            net='unknown (missing actual fees)' if p['net'] is None else f"{p['net']:,.2f}"
+            st.caption(f"Campaign {p['campaign_id']} · {p['category']} · {p['currency']} realized gross {p['gross']:,.2f} · gross less recorded fees {net}")
+        st.caption('Record actual fills/adjustments through GPT on explicit request. No hypothetical fills; no automatic orders.')
+    if trend:_sb_render_ask_gpt(gpt_slot,store,packet)
+    else:
+        with gpt_slot.container():st.caption('Select Trend to prepare the exact-scan Ask GPT handoff.')
+    if packet.get('_gpt_prompt'):packet['_sj_published_once']=True
+    st.caption(f"Policy {RULEBOOK_VERSION} · market scan {packet.get('_sj_market_scan_id')} · completed {packet.get('_gpt_completed_at')} UTC · EDGE bar {((ctx.get('row') or {}).get('bar_time'))}")
 
 
 def render_public_superbrain() -> None:
@@ -4550,147 +4841,13 @@ def render_public_superbrain() -> None:
                 else:
                     st.error(f"Scan failed: {exc}")
                 return
-    gpt_slot=st.empty()  # Blue Ask GPT immediately below Scan, filled after evidence is rendered.
+    gpt_slot=st.empty()  # Ask GPT directly below Scan; populated after the same-scan Trend is selected.
     packet=st.session_state.get("public_superbrain_last")
     if not packet or str(packet.get("instrument"))!=instrument:return
     packet['_gpt_entry_reference']=[]
     packet['_gpt_campaign_reference']=[]
-    _sb_render_current_renko(packet)
-    option_enabled = bool((packet.get('mapping') or {}).get('odme_scan_enabled'))
-    if packet.get('_scan_failed'):
-        st.error('Previous scan shown for historical reference only; the latest refresh failed. '
-                 'Live decisions are paused until Scan now succeeds.')
-    if not option_enabled:
-        _sb_render_edge_cash_terminal(store,instrument,packet)
-        _sb_render_ask_gpt(gpt_slot,store,packet)
-        return
-    _sb_render_freshness(packet)
-    ctx=_sb_authoritative_edge_context(packet)
-    row=ctx.get("row") or {}
-    healthy=_edge_live_ok(packet)
-    market=session_status(instrument)
-    if not healthy and market['state']!='CLOSED':
-        st.error('EDGE is not live, not ACTIVE or on the wrong execution timeframe. No new entries or automatic risk decisions. You may still record an executed trade.')
-    elif not healthy and market['state']=='CLOSED' and not last_session_snapshot(instrument,row.get('bar_time')):
-        st.warning('Market closed, but the latest EDGE observation is not from a recent verified session. Historical bias may be unavailable.')
-    analysis=packet.get("analysis") or {}
-    odmea=_sb_odme_assessment(packet)
-    bias_result=_sb_show_market_bias(packet, ctx, healthy) or {}
-    lm=_sb_combined_level_ladder(packet,analysis)
-    if not packet.get("odme_live"):
-        st.warning("**WAIT** — Fresh ODME unavailable; no new trade recommendation.")
-    if lm.get("level_warning"):st.warning(lm["level_warning"])
-    active=[t for t in (packet.get("open_trades") or []) if str(t.get("status","ACTIVE") or "ACTIVE").upper() not in {"CLOSED","EXIT","TARGET","INVALIDATED","EXPIRED","CANCELLED"}]
-    # A previously stored READY setup is never a live entry during a closure
-    # or a feed outage—even if fresh ODME happened to be returned.
-    pending=_sb_pending_setups(store,instrument,packet) if healthy else []
-    if healthy and packet.get('setup_error'):
-        st.warning('Current setup records could not be verified. New entries are WAIT until a fresh Scan succeeds; '
-                   'existing campaigns remain visible.')
-    if not healthy:
-        st.info('**New entry: WAIT** — live session data required. Previous setups remain stored; no entry is authorised from the last-session scan.')
-    if active:
-        try:
-            if '_sb_bias_tape' in packet:
-                packet['_confirmed_edge_tape'] = packet['_sb_bias_tape']
-            else:
-                packet['_confirmed_edge_tape'] = read_edge_tape(store, instrument, max_rows=350)
-        except Exception:
-            packet['_confirmed_edge_tape'] = []
-        st.markdown("### Active campaigns")
-        for trade in active:
-            setup=_sb_setup_for_trade(store,trade,packet)
-            st.write(f"**{trade.get('trade_id') or 'Campaign'} · {_sb_exposure_text(trade)}**")
-            _sb_render_campaign_plan(store,packet,trade)
-            if not healthy:st.info('**PAUSED — NOT A LIVE MANAGEMENT CALL.** Record actual executed adjustments if needed; reassess after a fresh live scan.')
-            decisions=_edge_manage_trade(packet,trade) if healthy else [{'action':'REVIEW','reason':'PAUSED — no verified live EDGE.'}]
-            if not decisions:
-                st.warning('**REVIEW** — No verified underlying campaign plan. Reconcile actual trade type, SL and target; legacy protection is retained where recorded.')
-            for d in decisions:
-                readout=_sb_campaign_plain_language(trade,d,bias_result,packet)
-                packet['_gpt_campaign_reference'].append({'trade_id':trade.get('trade_id'),'decision':d,'display':readout})
-                st.markdown(f"**Plan:** {readout['status']}")
-                st.write(f"**Behaviour:** {readout['behavior']}")
-                if readout.get('entry_thesis'):
-                    st.caption('Entry note (historical, user-recorded): '+readout['entry_thesis'])
-                msg=f"**{readout['action']}** — {d.get('option_type')} {_sb_fmt_level(d.get('strike'))}"
-                if d.get('target') is not None:msg+=f" → {_sb_fmt_level(d['target'])}"
-                if readout['action'].startswith(('EXIT','ROLL OUT')):st.error(msg)
-                elif readout['action']=='ROLL IN':st.success(msg)
-                elif readout['action']=='REVIEW':st.warning(msg)
-                else:st.info(msg)
-                if readout['reason']:st.caption('Why: '+readout['reason'])
-            with st.expander("Record management action",expanded=False):
-                _sb_render_management_confirmation(store,packet,trade,setup,analysis,final_decisions=decisions,companion_action=None)
-    if healthy:_sb_show_directional_review(packet)
-    if pending:
-        st.markdown("### Renko AURORA")
-        active_setup_ids={str(_sb_json(t.get('metadata_json','')).get('parent_setup_id') or '') for t in active}
-        active_candidates = [s for s in pending if
-                             str(s.get('status') or '').upper() == 'PENDING_ENTRY' and
-                             str(s.get('record_id') or '') not in active_setup_ids]
-        if not active_candidates:
-            st.info('**WAIT — No currently eligible new entry.** Existing FP break-watches '
-                    'remain observational, not entry permission.')
-        live_candidates_shown = 0
-        for setup in active_candidates:
-            if str(setup.get('record_id') or '') in active_setup_ids:continue
-            if str(setup.get('status') or '').upper()!='PENDING_ENTRY':continue
-            # Archived Level-2 PENDING records are not current trade ideas.
-            # In particular, do not present stale ODME AVOID cards for old FPs.
-            matrix=_edge_entry_matrix_for(setup,packet)
-            if str(matrix.get('status') or '').upper() in {'STALE', 'PLAYED_OUT'}:
-                continue
-            live_candidates_shown += 1
-            md=_sb_setup_md(setup)
-            ready=_sb_compact_manual_choices(matrix)
-            packet['_gpt_entry_reference'].append({'setup':setup,'matrix':{k:v for k,v in matrix.items() if k!='level_map'},'display_choices':ready})
-            opt=matrix.get('option_type') or _edge_option_for_setup(setup)
-            fp = md.get('fp') if isinstance(md.get('fp'), dict) else {}
-            side = str(fp.get('side') or '').upper()
-            lo, hi = _sb_num(fp.get('low')), _sb_num(fp.get('high'))
-            zone = (f"{_sb_fmt_level(lo)}–{_sb_fmt_level(hi)}"
-                    if lo is not None and hi is not None else 'current FP')
-            name = str(md.get('setup_name') or setup.get('strategy_type') or '').upper()
-            branch = ('Demand break' if 'DEMAND_BREAK' in name else
-                      'Supply break' if 'SUPPLY_BREAK' in name else
-                      'Demand defence' if side == 'DEMAND' else
-                      'Supply defence' if side == 'SUPPLY' else 'FP setup')
-            identity = f"{branch} {zone} · SELL {opt}"
-            if ready:
-                st.info(f"**{identity} — strike candidate only** · Confirm trade type, direction, SL, target and all current gates via Ask GPT.")
-                _sb_show_structural_candidate(matrix.get("structural_context") or {})
-                for choice in ready:
-                    st.write(f"**{' / '.join(choice['auroras'])} → candidate SELL {_sb_fmt_level(choice['strike'])} {opt} · L{choice['rank']}**")
-            else:
-                # Avoid repeating the missing rank in warnings (including L3).
-                status=str(matrix.get('status') or 'WAIT').upper()
-                reason=str(matrix.get('reason') or '').strip()
-                if status=='AVOID':
-                    danger = 'upside' if opt == 'CE' else 'downside' if opt == 'PE' else 'opposing'
-                    st.error(f"**AVOID {identity}** — Material {danger} ODME expansion risk against "
-                             f"the proposed short {opt}. {reason} Do not enter this leg.")
-                else:
-                    if "break is still pending" in reason.lower():
-                        st.warning(f"**WAIT {identity}** — {reason}")
-                        continue
-                    current_fp=_sb_short_fp_context(ctx)
-                    if current_fp=='Awaiting next FP event':
-                        st.warning(f"**WAIT {identity}** — {reason or 'No current EDGE defence/break confirmation or qualifying protected strike.'}")
-                    else:
-                        st.warning(f"**WAIT {identity}** — {reason or 'FP event is developing, but no sufficiently protected entry is established.'}")
-        if active_candidates and not live_candidates_shown:
-            st.info('**WAIT — No fresh EDGE FP defence or break qualifies for entry.** '
-                    'Older zones and completed defence reactions remain in the market story, not offered as live setups.')
-    elif not active:
-        st.info("No fresh FP setup. A verified surviving structural thesis or same-direction tactical journey may still qualify; Ask GPT for independent current assessment.")
-    with st.expander("View ODME levels and full structural map",expanded=False):
-        summary=_sb_level_map_summary(lm)
-        if summary:st.caption(summary)
-        _sb_render_odme(packet)
-    with st.expander("Record trade taken (anytime — including WAIT)",expanded=False):
-        _sb_render_trade_confirmation(store,instrument,packet)
-    _sb_render_ask_gpt(gpt_slot,store,packet)
+    _sb_render_journey_terminal(store,instrument,packet,gpt_slot)
+
 
 def _run_expired_cleanup_once(store: Any, show_notice: bool = True) -> None:
     """Automatically remove finished-expiry ODME snapshots once per India date."""
