@@ -144,7 +144,7 @@ class HandoffTests(unittest.TestCase):
         kwargs=dict(rulebook_version=j.VERSION,edge=dict(exec_tf='15'),edge_live=True,odme_summary={},assessment={},level_map={},entries=[],campaigns={},context=ctx,strikes=[110] if options else [])
         return p,kwargs
     def test_edge_ready_prompt_news_odme(self):
-        p,kw=self.make();r=h.build_row(p,**kw);self.assertEqual(r[9],'READY');self.assertEqual(r[7],'FALSE');q=h.prompt_for(r);self.assertIn('ODME / Event Risk / Action',q);self.assertIn('BULLISH',q)
+        p,kw=self.make();r=h.build_row(p,**kw);self.assertEqual(r[9],'READY');self.assertEqual(r[7],'FALSE');q=h.prompt_for(r);self.assertIn('Why This View / Event Risk / Next Action Recommendation',q);self.assertNotIn('Why This View / ODME',q);self.assertIn('No separate GPT ODME or campaign management heading',q);self.assertIn('BULLISH',q)
     def test_wrong_tf_blocked(self):
         p,kw=self.make();kw['context']['trend_tf']='3';self.assertRaises(ValueError,h.build_row,p,**kw)
     def test_wrong_version_blocked(self):

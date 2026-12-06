@@ -7,7 +7,7 @@ from datetime import datetime
 from collections import defaultdict
 from statistics import median
 
-VERSION='SB_JOURNEY_20261206_V1'
+VERSION='SB_JOURNEY_20261206_V2'
 CORE_VERSION='SB_EDGE_ODME_20261022_V2'
 LEDGER_TAB='SB_EXECUTION_LEDGER'
 HEADERS=['event_id','executed_at','instrument','campaign_id','leg_id','category','contract_type','contract_id','expiry','strike','side','effect','quantity','quantity_unit','multiplier','fill_price','currency','fees','underlying_sl','roll_id','scan_id','recorded_at','notes']

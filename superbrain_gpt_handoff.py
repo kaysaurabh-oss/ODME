@@ -7,8 +7,8 @@ import re
 from datetime import date, datetime, timezone
 from urllib.parse import urlencode
 
-VERSION = 'SB_GPT_COMMENTARY_20261206_V1'
-POLICY = 'SB_JOURNEY_20261206_V1'
+VERSION = 'SB_GPT_COMMENTARY_20261206_V2'
+POLICY = 'SB_JOURNEY_20261206_V2'
 CORE = 'SB_EDGE_ODME_20261022_V2'
 TAB = 'SB_GPT_SCAN'
 HEADERS = ['scan_id','instrument','completed_at_utc','rulebook_version','commentary_version',
@@ -106,7 +106,7 @@ def prompt_for(row):
             f'expiry: {expiry or "EDGE-only"}; ODME scan UTC: {odme_at or "not verified"}; effective rulebook: {rulebook}; commentary protocol: {protocol}; receipt: {status}. '
             f'MyStructure Trend: {ctx.get("trend")}; EDGE execution TF: {ctx.get("trend_tf")}m; observation UTC: {ctx.get("trend_observed_at")}. '
             'Read current ODME_Angel_Memory SUPERBRAIN_RULES and SB_RULE_METADATA; verify effective policy S34 and core compatibility S2, exact SB_GPT_SCAN receipt, latest required-TF EDGE, ODME freshness if applicable, actual SB_EXECUTION_LEDGER and legacy campaigns. '
-            'Review exposure first; independently judge both FP destinations, travel and expected reaction, rate each LOW/MODERATE/HIGH, use exact locked Structural Bias / Most Likely / Alternate Route / Why This View / ODME / Event Risk / Action headings. Explain current ODME positioning, POC/value area/walls where material, expansion and hedge risk; EDGE-only ODME not applicable. Retrieve and explain verified current relevant news/events and forthcoming catalysts as before; if not verified say so. '
+            'Review exposure first; independently judge both FP destinations, travel and expected reaction, rate each LOW/MODERATE/HIGH, use exact locked Structural Bias / Most Likely / Alternate Route / Why This View / Event Risk / Next Action Recommendation headings. Integrate material ODME positioning, POC/value area/walls and directional expansion into Why This View; integrate ODME-specific trade rationale into Next Action Recommendation. No separate GPT ODME or campaign management heading. Review each actual campaign first within Next Action Recommendation: structural accumulation/hold/reduce/exit via user Renko, eligible covered hedge sell/hold/roll/close with verified strike/expiry/rank and risk, then optional gated long/short scalping preference with strict user-managed SL. EDGE-only ODME not applicable. Retrieve and explain verified current relevant news/events and forthcoming catalysts as before; if not verified say so. '
             'Structural cash/futures only via user-managed Renko; do not request Renko state or SL for journey commentary. Covered L1/L2 hedges only with actual average, coverage and adverse expansion gates. Optional strict-SL Scalper only under GPT_SCALPING. '
             'App is evidence reference, not forecast authority. No standalone options, tactical Renko, invented prices, auto scans, orders or recording unless explicitly requested.')
 
