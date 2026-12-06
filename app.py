@@ -4427,14 +4427,7 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                 summary={k:live[k] for k in fields if k in live}
                 option_enabled=bool((packet.get('mapping') or {}).get('odme_scan_enabled'))
                 active=[t for t in packet.get('open_trades') or [] if str(t.get('status','ACTIVE')).upper() not in {'CLOSED','EXIT','TARGET','INVALIDATED','EXPIRED','CANCELLED'}]
-                outlook=packet.get('_gpt_outlook_reference') or {}
-                # Export the app's actual prose and monitor reconciliation; the
-                # independently retrieved history remains primary evidence.
-                outlook_ref={k:outlook[k] for k in ('label','commentary','why_commentary','evidence_quality','renko_preference','higher_tf_destination','journey_destinations') if k in outlook}
-                monitor=outlook.get('journey_monitor') or {}
-                outlook_ref['journey_monitor']={k:monitor[k] for k in ('version','reconciliation','memory_ok','calibration') if k in monitor}
-                # Compact, source-grounded encounter paths from the app's SQLite-aware monitor.
-                outlook_ref['journey_monitor']['paths']={str(k):{f:v[f] for f in ('zone','expected','state','approaching','notes','pressure','asof') if f in v} for k,v in (monitor.get('paths') or {}).items() if isinstance(v,dict)}
+                outlook_ref={}  # No app forecast or commentary in V3.
                 # Only export real quotes needed by app choices and existing campaigns.
                 expiry=str((packet.get('mapping') or {}).get('selected_expiry') or '')
                 pairs=set()
@@ -4453,6 +4446,9 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                 for entry in packet.get('_gpt_entry_reference') or []:
                     candidate=entry.get('hedge_candidate') or {}
                     if candidate.get('status')=='CANDIDATE':pairs.add((candidate.get('option_type'),candidate.get('strike')))
+                for leg in (packet.get('_sj_ledger') or {}).get('legs') or []:
+                    if leg.get('quantity') and str(leg.get('expiry') or '').upper()==expiry.upper():
+                        pairs.add((str(leg.get('contract_type') or '').upper(),_sb_num(leg.get('strike'))))
                 summary['verified_quotes']=[q for opt,strike in sorted(pairs,key=str)
                     if opt in {'CE','PE'} and strike is not None
                     for q in [_sb_entry_quote(packet,opt,strike,expiry)] if q]
@@ -4475,7 +4471,7 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                     entries=packet.get('_gpt_entry_reference') or [],
                     campaigns={'trades':active,'app_management':packet.get('_gpt_campaign_reference') or []},
                     context={'session':session_status(str(packet.get('instrument') or '')),
-                             'outlook_reference':outlook_ref,'journey_reference':packet.get('_sj_forecast') or {},
+                             'outlook_reference':outlook_ref,'journey_reference':{},
                              'trend':packet.get('_sb_trend'),'trend_tf':packet.get('_sb_trend_tf'),
                              'trend_observed_at':packet.get('_sb_trend_at'),'market_scan_id':packet.get('_sj_market_scan_id'),
                              'core_compatibility_version':CORE_RULEBOOK_VERSION,'effective_rulebook_version':RULEBOOK_VERSION,
@@ -4484,7 +4480,7 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                 packet['_gpt_prompt']=_gpt_publish(store,row)
                 packet['_gpt_receipt_status']=row[9]
             except Exception as exc:
-                st.caption('Ask GPT handoff unavailable ('+type(exc).__name__+'). Existing app analysis is unaffected; scan again to retry.')
+                st.caption('Ask GPT handoff unavailable ('+type(exc).__name__+'). Scan again to retry.')
                 return
         prompt=packet['_gpt_prompt']
         url=escape(_gpt_url(prompt),quote=True)
@@ -4716,68 +4712,25 @@ def _sj_management(packet,ctx,view,ledger,legacy,healthy,odme_verified):
 
 
 def _sb_render_journey_terminal(store,instrument,packet,gpt_slot):
-    ctx=_sb_authoritative_edge_context(packet);healthy=bool(_edge_live_ok(packet) and _gpt_recent(packet.get('_gpt_completed_at')) and not packet.get('_scan_failed'))
+    """Scan evidence and immutable handoff only; all judgement belongs to GPT."""
+    ctx=_sb_authoritative_edge_context(packet)
     _sb_render_freshness(_sj_exact_odme_packet(packet))
+    if packet.get('_scan_failed'):
+        st.warning('Previous scan is historical: refresh failed.')
     trend=_sj_render_trend(packet,ctx)
-    option_enabled=bool((packet.get('mapping') or {}).get('odme_scan_enabled'));odme_verified=bool(healthy and _sj_verified_odme(packet))
-    if packet.get('_scan_failed'):st.warning('Previous scan is historical: refresh failed. No live guidance.')
-    if healthy and '_sj_tape' not in packet:
-        try:packet['_sj_tape']=read_edge_tape(store,instrument,include_fp_journey=True)
-        except Exception:packet['_sj_tape']=[]
-        try:packet['_sj_events']=read_level2_history(store,instrument,ctx.get('row') or {})
-        except Exception:packet['_sj_events']=[]
-    tape=packet.get('_sj_tape') or []
-    view=_sj.forecast(ctx,trend,_sj_current_assessment(packet) if odme_verified else {},tape,packet.get('_sj_events') or [],healthy=healthy,option_enabled=option_enabled)
-    ledger=_sj_execution_ledger(store,packet)
-    legacy=[t for t in packet.get('open_trades') or [] if str(t.get('status','ACTIVE')).upper() not in {'CLOSED','EXIT','TARGET','INVALIDATED','EXPIRED','CANCELLED'}]
-    action,notes,scalp,records=_sj_management(packet,ctx,view,ledger,legacy,healthy,odme_verified)
-    if not trend:
-        if not action.startswith(('REVIEW','EXIT','REDUCE')):action='WAIT — select current Trend'
-        scalp=None
-    if packet.get('setup_error'):
-        notes.append('Current campaign/setup source may be incomplete; no new exposure or roll authorization.')
-        if not action.startswith(('REVIEW','EXIT','REDUCE')):action='REVIEW — reconcile current campaign source'
-        scalp=None;packet['_gpt_entry_reference']=[]
-    st.markdown('### Journey')
-    st.markdown('**Structural Bias**')
-    st.write(f"{view['trend'] or 'Trend not selected'} · EDGE {ctx.get('exec_tf') or '?'}m · price {_sb_fmt_level(ctx.get('price'))}")
-    if view['origin']:st.caption('Origin candidate: '+_sj.fmt_zone(view['origin'])+'; reconcile actual survival and chronology.')
-    else:st.caption('Origin: not independently verified in current app book; review history in Ask GPT.')
-    r=view['support']
-    if r:st.caption(f"Supporting {r.get('role')} {r.get('side')} · {r.get('tf')}m · {_sb_fmt_level(r.get('low'))}–{_sb_fmt_level(r.get('high'))} · distal {_sb_fmt_level(r.get('distal'))}")
-    else:st.caption('Supporting structural boundary not verified.')
-    _sj_render_route('Most Likely',view['primary']);_sj_render_route('Alternate Route',view['alternate'])
-    st.markdown('**Why This View**');st.write(view['why']);st.caption('App evidence baseline; Ask GPT independently judges both destinations, reaction and material event risk. Conviction is qualitative, not a probability.')
-    st.markdown('**Structural execution**')
-    # Campaign risk is always computed first; only one effective action is displayed.
-    if not (legacy or any(l.get('quantity') for l in ledger.get('legs',[]))):st.info(action)
-    else:st.caption('Existing exposure takes priority; see Campaign Management below.')
-    if scalp:st.warning(f'SCALPING {scalp} — optional direction only; use user-managed Scalper with strict SL, verify actual route/risk before execution.')
-    _sj_render_odme_section(packet,view,odme_verified,option_enabled)
-    st.markdown('### Campaign Management')
-    if legacy or any(l.get('quantity') for l in ledger.get('legs',[])) or not ledger.get('ok'):st.info(action)
-    else:st.caption('No verified open new-framework exposure or active legacy campaign for this scan.')
-    for note in notes:st.write(note)
-    packet['_sj_forecast']=dict(view,action=action,scalp=scalp,management_notes=notes)
-    packet['_gpt_campaign_reference']=records
-    packet['_gpt_outlook_reference']={'label':view['trend'] or 'UNAVAILABLE','why_commentary':view['why'],'evidence_quality':view['primary']['conviction'],'journey_destinations':{'most_likely':view['primary'],'alternate':view['alternate']}}
-    with st.expander('Recorded exposure and P/L',expanded=False):
-        if not ledger.get('ok'):st.warning(ledger.get('error') or 'Ledger unverified.')
-        if not ledger.get('legs'):st.caption('No verified new-framework fills in this instrument ledger. Legacy exposures above remain separate.')
-        for l in ledger.get('legs') or []:
-            st.write(f"{l['category']} · {l['campaign_id']} / {l['leg_id']} · {l['contract_id']} · open {l['quantity']:g} {l['quantity_unit']} · avg {_sb_fmt_level(l['average'])} · realised gross {l['currency']} {l['gross']:,.2f}")
-        for p in ledger.get('totals') or []:
-            net='unknown (missing actual fees)' if p['net'] is None else f"{p['net']:,.2f}"
-            st.caption(f"{p['category']} · {p['currency']} realised gross {p['gross']:,.2f} · gross less recorded fees {net}")
-        for p in ledger.get('campaign_totals') or []:
-            net='unknown (missing actual fees)' if p['net'] is None else f"{p['net']:,.2f}"
-            st.caption(f"Campaign {p['campaign_id']} · {p['category']} · {p['currency']} realized gross {p['gross']:,.2f} · gross less recorded fees {net}")
-        st.caption('Record actual fills/adjustments through GPT on explicit request. No hypothetical fills; no automatic orders.')
-    if trend:_sb_render_ask_gpt(gpt_slot,store,packet)
+    # Keep actual ledger evidence, without generating a forecast or management plan.
+    if trend and not packet.get('_gpt_prompt') and _gpt_recent(packet.get('_gpt_completed_at')) and not packet.get('_scan_failed'):
+        _sj_execution_ledger(store,packet)
+    packet['_sj_forecast']={}
+    packet['_gpt_outlook_reference']={}
+    packet['_gpt_campaign_reference']=[]
+    packet['_gpt_entry_reference']=[]
+    if trend:
+        _sb_render_ask_gpt(gpt_slot,store,packet)
     else:
-        with gpt_slot.container():st.caption('Select Trend to prepare the exact-scan Ask GPT handoff.')
+        with gpt_slot.container():st.caption('Select Trend to prepare Ask GPT.')
     if packet.get('_gpt_prompt'):packet['_sj_published_once']=True
-    st.caption(f"Policy {RULEBOOK_VERSION} · market scan {packet.get('_sj_market_scan_id')} · completed {packet.get('_gpt_completed_at')} UTC · EDGE bar {((ctx.get('row') or {}).get('bar_time'))}")
+    st.caption(f"Policy {RULEBOOK_VERSION} · scan {packet.get('_sj_market_scan_id')} · completed {packet.get('_gpt_completed_at')} UTC")
 
 
 def render_public_superbrain() -> None:
@@ -4799,13 +4752,13 @@ def render_public_superbrain() -> None:
     except Exception as exc:
         if '429' in str(exc) or 'Quota exceeded' in str(exc):
             st.error('Google Sheets read quota temporarily exhausted. SuperBrain cannot verify current data; '
-                     'no live entry or management verdict is authorised. Retry after the quota resets.')
+                     'retry after the quota resets.')
         else:
             st.error(f"Market data connection unavailable: {exc}")
         return
     rule_gate = _sb_screen_rulebook_gate()
     if not rule_gate.get('ok'):
-        st.error('SuperBrain rules are unavailable or stale. New entries and automatic management are PAUSED until the current locked rulebook is verified. ' +
+        st.error('SuperBrain rules are unavailable or stale. Scan handoff paused until the current locked rulebook is verified. ' +
                  str(rule_gate.get('reason') or f"Sheet version {rule_gate.get('version')}, status {rule_gate.get('state')}; app needs {RULEBOOK_VERSION}."))
         return
     if instruments is None or instruments.empty:
@@ -4814,8 +4767,8 @@ def render_public_superbrain() -> None:
     instrument=st.selectbox("Instrument",instruments["instrument"].astype(str).tolist(),key="public_superbrain_instrument")
     chosen=instruments[instruments['instrument'].astype(str).eq(instrument)].iloc[0]
     option_enabled=bool(chosen.get('odme_scan_enabled'))
-    st.caption('EDGE + ODME' if option_enabled else 'EDGE-only · direct BUY/SELL')
-    if st.button("Scan now" if option_enabled else "Analyse EDGE",type="primary",use_container_width=True,key="scan_superbrain_public"):
+    st.caption('EDGE + ODME' if option_enabled else 'EDGE-only')
+    if st.button("Scan now" if option_enabled else "Scan EDGE",type="primary",use_container_width=True,key="scan_superbrain_public"):
         with st.spinner("Reading EDGE and scanning ODME..." if option_enabled else "Reading EDGE — no ODME scan..."):
             try:
                 # HARD GATE: current authoritative rulebook, NOT UI's 12s cache.
@@ -4837,7 +4790,7 @@ def render_public_superbrain() -> None:
                     prior['_scan_failed'] = True
                 if '429' in str(exc) or 'Quota exceeded' in str(exc):
                     st.error('Scan paused: Google Sheets quota exceeded. The earlier scan is NOT a live verdict; '
-                             'no entry or automatic campaign action is authorised until a fresh scan succeeds.')
+                             'a fresh scan is required.')
                 else:
                     st.error(f"Scan failed: {exc}")
                 return
@@ -5894,7 +5847,7 @@ def _run_enabled_batch_scan() -> Dict[str, Any]:
                 expiry,
                 save_only_if_changed=True,
             )
-            blocks.append(_batch_instrument_summary(instrument, expiry, outcome))
+            blocks.append(f"{instrument} | {expiry} | Scan completed | usable OI: {outcome.get('usable', 'unverified')} | saved: {outcome.get('saved')}")
             details.append(
                 f"{instrument}: OK; changed={outcome.get('changed')} saved={outcome.get('saved')}"
             )
@@ -5916,7 +5869,7 @@ def _run_enabled_batch_scan() -> Dict[str, Any]:
 
 def render_manual_batch_scan(key_suffix: str) -> None:
     st.subheader("Manual Scan All")
-    st.caption("Scans every instrument with Enable Scan switched on, saves changed ODME state, and shows the consolidated result here.")
+    st.caption("Scans every instrument with Enable Scan switched on, saves changed ODME state, and shows scan status here.")
     if st.button("Scan All Enabled", type="primary", use_container_width=True, key=f"manual_scan_all_{key_suffix}"):
         with st.spinner("Automatic Angel login → scanning enabled instruments..."):
             try:
@@ -6031,6 +5984,8 @@ def main_page() -> None:
     inject_css()
     store = get_store()
     app_header(store)
+    render_public_superbrain()
+    st.markdown("---")
     render_manual_batch_scan("main")
     st.markdown("---")
     angel: AngelConnector = st.session_state.angel
@@ -6142,7 +6097,7 @@ def main_page() -> None:
         fetch = st.button("Fetch Live + Save ODME Summary", type="primary")
 
     if fetch:
-        with st.spinner("Fetching live Angel chain, creating ODME commentary, saving compact summary..."):
+        with st.spinner("Fetching live Angel chain and saving ODME summary..."):
             try:
                 res = fetch_analyze_save(store, angel, master, instrument, expiry, force=True)
                 if res and res["usable"] > 0:
@@ -6158,27 +6113,8 @@ def main_page() -> None:
             except Exception as exc:
                 st.error(f"Unexpected fetch error: {exc}")
 
-    st.markdown("---")
-    st.subheader(f"Selected: {instrument} / {expiry}")
-    live_result = st.session_state.get("last_result_by_key", {}).get(key)
-    history = store.load_odme_history(key, limit=30)
-
-    if live_result:
-        display = result_to_display(live_result)
-        comparison = build_comparison_table(live_result)
-        render_odme_dashboard(display, comparison, live_result=live_result)
-    else:
-        saved = store.load_latest_odme_snapshot(key)
-        if saved:
-            previous_saved = _previous_row_for_saved_view(history, saved)
-            st.info("Showing last saved ODME summary. Cards and comparison are rebuilt from the last saved anchor; click Fetch Live + Save ODME Summary only when you want a fresh live update.")
-            display = saved_row_to_display(saved, previous_saved)
-            comparison = build_comparison_table({**reconstruct_saved_result(parse_previous_summary(saved), parse_previous_summary(previous_saved) if previous_saved else {}), "_previous_summary": parse_previous_summary(previous_saved) if previous_saved else {}, "anchor_snapshot_ts": previous_saved.get("ts", "") if previous_saved else ""}) if previous_saved else build_saved_comparison_table(history)
-            render_odme_dashboard(display, comparison, live_result=None)
-        else:
-            st.info("No saved ODME summary for this instrument+expiry yet. Click Fetch Live + Save ODME Summary.")
-
-    # Snapshot history intentionally hidden in final action-first UI.
+    # ODME scan results remain saved in the existing Sheets backend.
+    # No forecast, ODME commentary or campaign dashboard is rendered here.
 
 
 def main() -> None:

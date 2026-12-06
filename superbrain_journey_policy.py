@@ -1,5 +1,6 @@
-"""Structural journey v20261206: conservative app reference; no Pine/ODME recalculation/orders.
-GPT independently interprets the current authoritative evidence; app never asserts a fill.
+"""V3 policy identity and unchanged ledger/hedge helpers.
+Legacy forecast helper retained for backward compatibility only; V3 app never invokes it.
+The live Sheet and independent GPT judgement control V3 destinations and structural accumulation.
 """
 from __future__ import annotations
 import math
@@ -7,7 +8,7 @@ from datetime import datetime
 from collections import defaultdict
 from statistics import median
 
-VERSION='SB_JOURNEY_20261206_V2'
+VERSION='SB_JOURNEY_20261206_V3'
 CORE_VERSION='SB_EDGE_ODME_20261022_V2'
 LEDGER_TAB='SB_EXECUTION_LEDGER'
 HEADERS=['event_id','executed_at','instrument','campaign_id','leg_id','category','contract_type','contract_id','expiry','strike','side','effect','quantity','quantity_unit','multiplier','fill_price','currency','fees','underlying_sl','roll_id','scan_id','recorded_at','notes']
@@ -89,7 +90,7 @@ def fmt_zone(z):
     return 'Not verified' if not z else f"{z['side'].title()} FP {z['low']:,.2f}–{z['high']:,.2f} · {z['tf']}m · ID {z['zone_id']}"
 
 def forecast(ctx,trend,odme=None,tape=(),events=(),healthy=False,option_enabled=False):
-    """App evidence baseline, NOT GPT's independent forecast or trading authorisation."""
+    """Legacy V2 helper; unused in V3 and not a V3 policy implementation."""
     t=up(trend);px=num(ctx.get('price'));zs=zones(ctx);row=ctx.get('row') or {};odme=odme or {};of=direction(row.get('exec_of'));op=direction(odme.get('direction'));exp=direction(odme.get('expansion_direction'));sev=up(odme.get('expansion_risk'))
     progress,step,net=tape_progress(ctx,tape);td=direction(t)
     roles=[r for r in (ctx.get('defender') or {},ctx.get('challenger') or {}) if r and up(r.get('state')) not in BAD]
