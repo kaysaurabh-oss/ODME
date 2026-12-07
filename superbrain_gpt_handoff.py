@@ -42,6 +42,89 @@ def json_cell(value):
     return s
 
 
+# Additive transport revision; V3 receipt schema and effective trading rules stay compatible.
+MAJOR_TREND_REVISION = 'SB_GPT_PINE_MAJOR_TREND_20261207_R4'
+MS_FIELDS = ('major_trend','major_trend_tf','major_trend_reason','major_trend_bar_time',
+             'bull_origin_price','bull_origin_time','bull_origin_kind','bull_origin_status','bull_origin_protected',
+             'bear_origin_price','bear_origin_time','bear_origin_kind','bear_origin_status','bear_origin_protected')
+
+
+def _tf_key(v):
+    s=str(v or '').strip().upper()
+    if s.endswith('M'):s=s[:-1]
+    try:
+        n=float(s)
+        return str(int(n)) if math.isfinite(n) and n.is_integer() and n>0 else ''
+    except (ValueError,TypeError):return ''
+
+
+def _positive(v):
+    try:
+        if isinstance(v,bool):return None
+        n=float(v)
+        return n if math.isfinite(n) and n>0 else None
+    except (ValueError,TypeError,OverflowError):return None
+
+
+def extract_major_trend(packet, edge, *, edge_live=False):
+    """Read Pine output only; never derive trend from price, OF or a manual selection.
+
+    `verified` is integrity/identity of a timestamped observation, not live permission.
+    `live` additionally requires the existing EDGE live gate and a current bar.
+    """
+    def fail(reason):
+        return dict(source='EDGE_PINE',revision=MAJOR_TREND_REVISION,verified=False,
+                    live=False,trend=None,tf=None,observed_at=None,fields={},reason=reason)
+    row=edge.get('row') or {}; tf=_tf_key(row.get('tf')); req=_tf_key(row.get('edge_required_exec_tf') or row.get('exec_tf'))
+    instrument=str(packet.get('instrument') or '').strip().upper()
+    if (not instrument or str(row.get('instrument') or '').strip().upper()!=instrument or
+        str(row.get('source') or '').strip().upper()!='EDGE' or not tf or tf!=req or
+        tf!=_tf_key(edge.get('exec_tf')) or str(row.get('edge_tracking_state') or '').strip().upper()!='ACTIVE'):
+        return fail('No authoritative same-TF ACTIVE EDGE row.')
+    bar=_positive(row.get('bar_time'))
+    if bar is None or bar<1e12 or not bar.is_integer():return fail('Invalid EDGE candle time.')
+    # A newer control/STATE row must not be hidden by an older ACTIVE row.
+    tv=packet.get('tv_rows'); tv=tv.to_dict('records') if hasattr(tv,'to_dict') else (tv or [])
+    for other in tv:
+        if not isinstance(other,dict) or str(other.get('source') or '').strip().upper()!='EDGE' or str(other.get('instrument') or '').strip().upper()!=instrument:continue
+        stamp=_positive(other.get('bar_time')); otf=_tf_key(other.get('tf')); oreq=_tf_key(other.get('edge_required_exec_tf') or other.get('exec_tf'))
+        if stamp and (stamp>bar or (stamp==bar and oreq and oreq!=tf)):
+            return fail('Newer or conflicting EDGE timeframe state; current authority unresolved.')
+    try:
+        raw=row.get('raw_json'); raw=json.loads(raw) if isinstance(raw,str) else raw
+    except (ValueError,TypeError):return fail('EDGE raw_json is invalid.')
+    if not isinstance(raw,dict) or any(k not in raw for k in MS_FIELDS):return fail('Major Trend fields missing from EDGE; fresh feed required.')
+    fields={k:raw[k] for k in MS_FIELDS}
+    trend=fields['major_trend']; stamp=_positive(fields['major_trend_bar_time'])
+    if trend not in ('BULLISH','BEARISH','SIDEWAYS') or _tf_key(fields['major_trend_tf'])!=tf or stamp!=bar:
+        return fail('Major Trend TF, candle or classification mismatch.')
+    for side in ('bull','bear'):
+        prefix=side+'_origin_'; price=fields[prefix+'price']; time=fields[prefix+'time']; kind=fields[prefix+'kind']; status=fields[prefix+'status']; protected=fields[prefix+'protected']
+        if type(protected) is not bool or status not in ('Protected','Breached','Not formed') or protected!=(status=='Protected'):
+            return fail('Inconsistent '+side+' origin protection.')
+        if status=='Not formed':
+            if price is not None or time is not None:return fail('Unformed '+side+' origin has a level or timestamp.')
+        else:
+            origin_time=_positive(time)
+            if _positive(price) is None or origin_time is None or origin_time<1e12 or not origin_time.is_integer() or origin_time>bar or kind not in ('Original','Continuation'):
+                return fail('Invalid '+side+' origin level, timestamp or classification.')
+    bull=fields['bull_origin_protected']; bear=fields['bear_origin_protected']
+    # Integrity check only: do not create a trend when Pine output is absent.
+    consistency={ (True,False):('BULLISH','Bull protected'),(False,True):('BEARISH','Bear protected'),
+                  (True,True):('SIDEWAYS','Both protected'),(False,False):('SIDEWAYS','Neither protected') }
+    if (trend,fields['major_trend_reason'])!=consistency[(bull,bear)]:return fail('Pine trend and origin status disagree.')
+    try:
+        observed=datetime.fromtimestamp(bar/1000,timezone.utc)
+        completed=datetime.fromisoformat(str(packet.get('_gpt_completed_at') or '').replace('Z','+00:00'))
+        age=(completed-observed).total_seconds()
+        if age<0:return fail('Major Trend candle is later than the scan.')
+    except (ValueError,TypeError,OverflowError,OSError):return fail('Invalid scan/candle timestamp.')
+    current=bool(edge_live and not packet.get('_scan_failed') and age<=int(tf)*60+90)
+    return dict(source='EDGE_PINE',revision=MAJOR_TREND_REVISION,verified=True,live=current,
+                trend=trend,tf=tf,observed_at=observed.isoformat(),fields=fields,
+                reason=fields['major_trend_reason'] if current else 'Historical/non-live observation: '+fields['major_trend_reason'])
+
+
 def build_row(packet, *, rulebook_version, edge, edge_live, odme_summary, assessment,
               level_map, entries, campaigns, context, strikes):
     """Preserve exact scan identity, actual live ODME result even if not persisted.
@@ -52,8 +135,6 @@ def build_row(packet, *, rulebook_version, edge, edge_live, odme_summary, assess
         raise ValueError('No successful scan receipt.')
     if rulebook_version!=POLICY or context.get('effective_rulebook_version')!=POLICY or context.get('core_compatibility_version')!=CORE:
         raise ValueError('Wrong effective or compatibility policy version.')
-    if str(context.get('trend') or '').upper() not in {'BULLISH','BEARISH','SIDEWAYS'} or not context.get('trend_observed_at') or not str(context.get('trend_tf') or '') or str(context.get('trend_tf'))!=str(edge.get('exec_tf') or ''):
-        raise ValueError('Trend must match exact execution timeframe.')
     symbol=str(packet.get('instrument') or '').strip().upper()
     if not re.fullmatch(r'[A-Z0-9_:-]+',symbol):
         raise ValueError('Invalid instrument')
@@ -75,7 +156,12 @@ def build_row(packet, *, rulebook_version, edge, edge_live, odme_summary, assess
                    and not live.get('error') and strikes)
     session=context.get('session') or {}
     edge_live=bool(edge_live and session.get('is_open') is True)
-    status='READY' if edge_live and (odme_live or not option_enabled) else 'REVIEW_ONLY'
+    mt=extract_major_trend(packet,edge,edge_live=edge_live)
+    # A caller-supplied manual trend must never override the same-candle Pine result.
+    context=dict(context,trend=mt['trend'],trend_tf=mt['tf'],trend_observed_at=mt['observed_at'],
+                 trend_source=mt['source'],trend_verified=mt['verified'],trend_live=mt['live'],
+                 major_trend_revision=MAJOR_TREND_REVISION,major_trend_evidence=mt)
+    status='READY' if edge_live and mt['live'] and (odme_live or not option_enabled) else 'REVIEW_ONLY'
     # No stale summary masquerading as current ODME; carry actual partial results
     # explicitly labelled as unverified when the original scan returned them.
     odme={'verified':odme_live,'scan_meta':meta if option_enabled else {},
@@ -104,7 +190,8 @@ def prompt_for(row):
     ctx=json.loads(row[15])
     return (f'SuperBrain journey scan {symbol}. Exact app receipt ID: {scan_id}; market scan {ctx.get("market_scan_id")}; completed UTC: {completed}; '
             f'expiry: {expiry or "EDGE-only"}; ODME scan UTC: {odme_at or "not verified"}; effective rulebook: {rulebook}; commentary protocol: {protocol}; receipt: {status}. '
-            f'MyStructure Trend: {ctx.get("trend")}; EDGE execution TF: {ctx.get("trend_tf")}m; observation UTC: {ctx.get("trend_observed_at")}. '
+            f'Major Trend: {ctx.get("trend") or "UNVERIFIED"}; EDGE execution TF: {ctx.get("trend_tf") or "unverified"}; Pine candle UTC: {ctx.get("trend_observed_at") or "unverified"}; trend live: {ctx.get("trend_live") is True}; source revision: {ctx.get("major_trend_revision")}. '
+            'Major Trend and both origin states come only from the verified same-candle required-TF EDGE raw_json. Revalidate the latest complete authoritative EDGE packet; do not ask for or reuse a manual Trend. If unavailable, stale or mismatched, withhold Trend-dependent authorisation and continue unaffected campaign risk review. A closed-session origin is historical only. '
             'Read current ODME_Angel_Memory SUPERBRAIN_RULES and SB_RULE_METADATA; verify effective policy S34 and core compatibility S2, exact SB_GPT_SCAN receipt, latest required-TF EDGE, ODME freshness if applicable, actual SB_EXECUTION_LEDGER and legacy campaigns. '
             'Review exposure first; independently judge both destinations, using nearest relevant FP or active destination-side Defender/Challenger Location when FP is absent; give exact bounds/TF, travel and expected reaction, rate arrival and reaction separately LOW/MODERATE/HIGH, use exact locked Structural Bias / Most Likely / Alternate Route / Why This View / Event Risk / Next Action Recommendation headings. Integrate material ODME positioning, POC/value area/walls and directional expansion into Why This View; integrate ODME-specific trade rationale into Next Action Recommendation. No separate GPT ODME or campaign management heading. Review each actual campaign first within Next Action Recommendation: structural accumulation/hold/reduce/exit via user Renko, eligible covered hedge sell/hold/roll/close with verified strike/expiry/rank and risk, then optional gated long/short scalping preference with strict user-managed SL. Omit irrelevant/NA branches. Use concise natural prose; no price ladder or intermediate Location levels: assess those internally for travel and reaction. Retrieve and explain verified current relevant news/events and forthcoming catalysts as before; if not verified say so. '
             'Structural cash/futures only via user-managed Renko; prefer continuing accumulation on aligned Renko signals while the verified confirmed origin, compatible Trend and structural journey survive; no fresh FP event, elapsed-bar, large-decline, distance-travelled or distant-target veto; do not request Renko state or SL for journey commentary. Covered L1/L2 hedges only with actual average, coverage and adverse expansion gates. Optional strict-SL Scalper only under GPT_SCALPING. '

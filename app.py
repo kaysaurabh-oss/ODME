@@ -30,7 +30,7 @@ from superbrain_bridge import (
 from superbrain_edge_memory import read_edge_tape, intelligent_bias
 from superbrain_zone_forecast import read_level2_history
 from superbrain_journey_monitor import JourneyJournal, enhance_outlook
-from superbrain_gpt_handoff import build_row as _gpt_build_row, publish as _gpt_publish, chatgpt_url as _gpt_url, recent_receipt as _gpt_recent
+from superbrain_gpt_handoff import build_row as _gpt_build_row, publish as _gpt_publish, chatgpt_url as _gpt_url, recent_receipt as _gpt_recent, extract_major_trend as _gpt_extract_major_trend, MAJOR_TREND_REVISION as _gpt_mt_revision
 from superbrain_intelligence_history import _mj_verified_live_odme
 from superbrain_market_sessions import session_status, last_session_snapshot
 from superbrain_intelligence_history import (
@@ -55,7 +55,8 @@ def _sb_rulebook_gate(store: Any) -> Dict[str, Any]:
         markers=store.sheet.values_get("'SUPERBRAIN_RULES'!L34:L42").get('values') or []
         ok=(core==[['LOCKED',CORE_RULEBOOK_VERSION]] and len(policy)==17 and all(r==['LOCKED',RULEBOOK_VERSION] for r in policy)
             and len(meta)==17 and all(r==[RULEBOOK_VERSION,'LOCKED'] for r in meta)
-            and len(markers)==9 and all(r and RULEBOOK_VERSION in str(r[0]) for r in markers))
+            and len(markers)==9 and all(r and RULEBOOK_VERSION in str(r[0]) for r in markers)
+            and _gpt_mt_revision in str(markers[0][0]))
         return {'ok':ok,'version':RULEBOOK_VERSION if ok else 'UNVERIFIED','state':'LOCKED' if ok else 'PAUSE','reason':'' if ok else 'Current effective journey policy or metadata not verified.'}
     except Exception as exc:
         return {'ok':False,'reason':'Cannot verify current locked rulebook: '+type(exc).__name__}
@@ -4399,9 +4400,6 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
     """Optional GPT handoff; never modifies trading policy, alerts or campaign records."""
     from html import escape
     with slot.container():
-        if not packet.get('_sb_trend'):
-            st.caption('Select current MyStructure Trend on the execution timeframe to enable Ask GPT.')
-            return
         if packet.get('_scan_failed') or not packet.get('_gpt_scan_id'):
             st.caption('Ask GPT: scan again to prepare a verified handoff.')
             return
@@ -4489,7 +4487,7 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                     'padding:.65rem;border-radius:.5rem;font-weight:600;text-decoration:none;">Ask GPT</a>',
                     unsafe_allow_html=True)
         if packet.get('_gpt_receipt_status')!='READY':
-            st.caption('Review only: live data or ODME not verified.')
+            st.caption('Review only: Major Trend, live EDGE or ODME not verified.')
         with st.expander('Copy prompt if ChatGPT does not prefill',expanded=False):
             st.code(prompt,language=None)
 
@@ -4565,23 +4563,22 @@ def _sj_render_odme_section(packet,view,verified,enabled):
 
 
 def _sj_render_trend(packet,ctx):
-    """Single selection. Never reuse the previous scan's Trend; no confirm button."""
+    """Automatic same-scan Pine Major Trend; no user input, fallback or recalculation."""
     if not packet.get('_sj_market_scan_id'):packet['_sj_market_scan_id']=str(packet.get('_gpt_scan_id') or '')
-    tf=str(ctx.get('exec_tf') or '')
-    value=st.selectbox('Trend', ['Select Trend','Bullish','Bearish','Sideways'], key='sj_trend:'+packet['_sj_market_scan_id']+':'+tf,
-                       help='Read MyStructure on the same EDGE execution timeframe shown below.')
-    st.caption(f'MyStructure · EDGE execution TF: {tf or "unverified"}m')
-    selected=value.upper() if value.upper() in _sj.TRENDS and tf else None
-    prev=packet.get('_sb_trend')
-    if selected!=prev or (selected and packet.get('_sb_trend_tf')!=tf):
-        # A published receipt is immutable. A changed Trend gets a new receipt ID
-        # but NEVER a new market scan completion timestamp or longer expiry.
-        if packet.get('_gpt_prompt') or packet.get('_sj_published_once'):
-            packet['_gpt_scan_id']=uuid.uuid4().hex
+    mt=_gpt_extract_major_trend(packet,ctx,edge_live=(_edge_live_ok(packet) and
+        session_status(str(packet.get('instrument') or '')).get('is_open') is True and
+        _gpt_recent(packet.get('_gpt_completed_at'))))
+    packet['_sb_trend']=mt['trend'];packet['_sb_trend_tf']=mt['tf'];packet['_sb_trend_at']=mt['observed_at']
+    # Never expose an old manually selected receipt surviving an app hot reload.
+    if packet.get('_gpt_prompt') and packet.get('_sj_auto_trend_revision')!=_gpt_mt_revision:
+        packet['_scan_failed']=True
         packet.pop('_gpt_prompt',None);packet.pop('_gpt_receipt_status',None)
-        packet['_sb_trend']=selected;packet['_sb_trend_tf']=tf if selected else None
-        packet['_sb_trend_at']=datetime.now(timezone.utc).isoformat() if selected else None
-    return selected
+    packet['_sj_auto_trend_revision']=_gpt_mt_revision
+    if mt['verified']:
+        st.caption(f"Major Trend ({mt['tf']}m): {mt['trend']} · {'Pine confirmed' if mt['live'] else 'historical / review only'}")
+    else:
+        st.caption('Major Trend unavailable — '+mt['reason']+' Review only; no manual input.')
+    return mt['trend']
 
 
 def _sj_execution_ledger(store,packet):
@@ -4717,18 +4714,15 @@ def _sb_render_journey_terminal(store,instrument,packet,gpt_slot):
     _sb_render_freshness(_sj_exact_odme_packet(packet))
     if packet.get('_scan_failed'):
         st.warning('Previous scan is historical: refresh failed.')
-    trend=_sj_render_trend(packet,ctx)
-    # Keep actual ledger evidence, without generating a forecast or management plan.
-    if trend and not packet.get('_gpt_prompt') and _gpt_recent(packet.get('_gpt_completed_at')) and not packet.get('_scan_failed'):
+    _sj_render_trend(packet,ctx)
+    # Keep actual ledger evidence even if Major Trend is unavailable (review only).
+    if not packet.get('_gpt_prompt') and _gpt_recent(packet.get('_gpt_completed_at')) and not packet.get('_scan_failed'):
         _sj_execution_ledger(store,packet)
     packet['_sj_forecast']={}
     packet['_gpt_outlook_reference']={}
     packet['_gpt_campaign_reference']=[]
     packet['_gpt_entry_reference']=[]
-    if trend:
-        _sb_render_ask_gpt(gpt_slot,store,packet)
-    else:
-        with gpt_slot.container():st.caption('Select Trend to prepare Ask GPT.')
+    _sb_render_ask_gpt(gpt_slot,store,packet)
     if packet.get('_gpt_prompt'):packet['_sj_published_once']=True
     st.caption(f"Policy {RULEBOOK_VERSION} · scan {packet.get('_sj_market_scan_id')} · completed {packet.get('_gpt_completed_at')} UTC")
 
@@ -4794,7 +4788,7 @@ def render_public_superbrain() -> None:
                 else:
                     st.error(f"Scan failed: {exc}")
                 return
-    gpt_slot=st.empty()  # Ask GPT directly below Scan; populated after the same-scan Trend is selected.
+    gpt_slot=st.empty()  # Ask GPT directly below Scan; populated automatically from the same-scan EDGE feed.
     packet=st.session_state.get("public_superbrain_last")
     if not packet or str(packet.get("instrument"))!=instrument:return
     packet['_gpt_entry_reference']=[]
