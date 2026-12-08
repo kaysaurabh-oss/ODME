@@ -7,8 +7,10 @@ import re
 from datetime import date, datetime, timezone
 from urllib.parse import urlencode
 
-VERSION = 'SB_GPT_COMMENTARY_20261206_V3'
-POLICY = 'SB_JOURNEY_20261206_V3'
+# Same 16-column transport schema; new prompt/policy identity.
+VERSION = 'SB_GPT_COMMENTARY_20261208_V5'
+POLICY = 'SB_SUPERBRAIN_20261208_V5'
+LEGACY_JOURNEY = 'SB_JOURNEY_20261206_V3'
 CORE = 'SB_EDGE_ODME_20261022_V2'
 TAB = 'SB_GPT_SCAN'
 HEADERS = ['scan_id','instrument','completed_at_utc','rulebook_version','commentary_version',
@@ -161,6 +163,7 @@ def build_row(packet, *, rulebook_version, edge, edge_live, odme_summary, assess
     context=dict(context,trend=mt['trend'],trend_tf=mt['tf'],trend_observed_at=mt['observed_at'],
                  trend_source=mt['source'],trend_verified=mt['verified'],trend_live=mt['live'],
                  major_trend_revision=MAJOR_TREND_REVISION,major_trend_evidence=mt)
+    # READY means evidence transport is ready, never that a trade is authorised.
     status='READY' if edge_live and mt['live'] and (odme_live or not option_enabled) else 'REVIEW_ONLY'
     # No stale summary masquerading as current ODME; carry actual partial results
     # explicitly labelled as unverified when the original scan returned them.
@@ -188,14 +191,32 @@ def build_row(packet, *, rulebook_version, edge, edge_live, odme_summary, assess
 def prompt_for(row):
     scan_id,symbol,completed,rulebook,protocol,expiry,edge_live,odme_live,odme_at,status=row[:10]
     ctx=json.loads(row[15])
-    return (f'SuperBrain journey scan {symbol}. Exact app receipt ID: {scan_id}; market scan {ctx.get("market_scan_id")}; completed UTC: {completed}; '
-            f'expiry: {expiry or "EDGE-only"}; ODME scan UTC: {odme_at or "not verified"}; effective rulebook: {rulebook}; commentary protocol: {protocol}; receipt: {status}. '
-            f'Major Trend: {ctx.get("trend") or "UNVERIFIED"}; EDGE execution TF: {ctx.get("trend_tf") or "unverified"}; Pine candle UTC: {ctx.get("trend_observed_at") or "unverified"}; trend live: {ctx.get("trend_live") is True}; source revision: {ctx.get("major_trend_revision")}. '
-            'Major Trend and both origin states come only from the verified same-candle required-TF EDGE raw_json. Revalidate the latest complete authoritative EDGE packet; do not ask for or reuse a manual Trend. If unavailable, stale or mismatched, withhold Trend-dependent authorisation and continue unaffected campaign risk review. A closed-session origin is historical only. '
-            'Read current ODME_Angel_Memory SUPERBRAIN_RULES and SB_RULE_METADATA; verify effective policy S34 and core compatibility S2, exact SB_GPT_SCAN receipt, latest required-TF EDGE, ODME freshness if applicable, actual SB_EXECUTION_LEDGER and legacy campaigns. '
-            'Review exposure first; independently judge both destinations, using nearest relevant FP or active destination-side Defender/Challenger Location when FP is absent; give exact bounds/TF, travel and expected reaction, rate arrival and reaction separately LOW/MODERATE/HIGH, use exact locked Structural Bias / Most Likely / Alternate Route / Why This View / Event Risk / Next Action Recommendation headings. Integrate material ODME positioning, POC/value area/walls and directional expansion into Why This View; integrate ODME-specific trade rationale into Next Action Recommendation. No separate GPT ODME or campaign management heading. Review each actual campaign first within Next Action Recommendation: structural accumulation/hold/reduce/exit via user Renko, eligible covered hedge sell/hold/roll/close with verified strike/expiry/rank and risk, then optional gated long/short scalping preference with strict user-managed SL. Omit irrelevant/NA branches. Use concise natural prose; no price ladder or intermediate Location levels: assess those internally for travel and reaction. Retrieve and explain verified current relevant news/events and forthcoming catalysts as before; if not verified say so. '
-            'Structural cash/futures only via user-managed Renko; prefer continuing accumulation on aligned Renko signals while the verified confirmed origin, compatible Trend and structural journey survive; no fresh FP event, elapsed-bar, large-decline, distance-travelled or distant-target veto; do not request Renko state or SL for journey commentary. Covered L1/L2 hedges only with actual average, coverage and adverse expansion gates. Optional strict-SL Scalper only under GPT_SCALPING. '
-            'App is scan/evidence only, not forecast authority. No standalone options, tactical Renko, invented prices, auto scans, orders or recording unless explicitly requested.')
+    return (
+        f'SuperBrain — Get Commentary for {symbol}. Exact SB_GPT_SCAN receipt ID: {scan_id}; '
+        f'market scan ID: {ctx.get("market_scan_id")}; completed UTC: {completed}; '
+        f'expiry: {expiry or "EDGE-only"}; ODME scan UTC: {odme_at or "not verified"}; '
+        f'EDGE live: {edge_live}; ODME live: {odme_live}; receipt status: {status}; '
+        f'rulebook at scan: {rulebook}; handoff protocol: {protocol}. '
+        'First read the CURRENT SUPERBRAIN_RULES tab of ODME_Angel_Memory '
+        '(https://docs.google.com/spreadsheets/d/14kiqCPXDI_K33HZV8b1-wYvoStqNx9JvXGHibNY77SA/edit#gid=1904567890). '
+        'It is the sole authoritative trading and presentation policy; verify RULEBOOK_VERSION, LOCKED status and applicable in-row metadata. '
+        'The version at scan is not a substitute for the current Sheet. If policy or receipt compatibility cannot be verified, '
+        'withhold affected live authorisation and continue supported review under the verified current rules. '
+        'Read the exact receipt in SB_GPT_SCAN and independently validate identity, instrument, expiry, timestamps, session, '
+        'latest complete confirmed required-execution-TF EDGE packet, same-bar Pine Major Trend/origins, and matching current ODME/Angel data where applicable. '
+        'Read comparable EDGE tape and matching-expiry ODME snapshots as required by the current rules; keep historical evidence separate. '
+        'Read actual open campaigns from superbrain_memory and SB_EXECUTION_LEDGER and evaluate existing exposure before new risk. '
+        'Apply the current Sheet universal and HARD_GATE rules first, then only applicable independent branches. '
+        'The app is an evidence transport, not analytical or trading authority. READY is not a trade approval; '
+        'legacy app fields and compatibility tags are not policy. Never infer explicit directional expansion from a score or tilt. '
+        'Use the exact current locked commentary presentation (MARKET_STORY, PRICE_JOURNEY, PRICE_MAP, ACTION_PRESENTATION, GPT_EVENT_RISK): '
+        'Market Story; Expected Price Journey (Most Likely, Counterattack); Price Map; '
+        'Campaign Management Action (conditional under the rules); New Recommended Actions (Structural, Non-Arrival, Scalping as applicable); '
+        'ODME Commentary (options-enabled only, directional bias and expansion only); Event Risk. '
+        'Be concise and natural; follow the Sheet for all eligibility, omissions, freshness, evidence and risk requirements. '
+        'No invented data, no manual Major Trend, no automatic scans, orders, recordings, stop changes or monitoring. '
+        'If evidence is missing or stale, state material limitations and withhold only affected authorisation as the rules require.'
+    )
 
 
 def publish(store,row):

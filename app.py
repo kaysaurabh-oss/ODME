@@ -30,7 +30,7 @@ from superbrain_bridge import (
 from superbrain_edge_memory import read_edge_tape, intelligent_bias
 from superbrain_zone_forecast import read_level2_history
 from superbrain_journey_monitor import JourneyJournal, enhance_outlook
-from superbrain_gpt_handoff import build_row as _gpt_build_row, publish as _gpt_publish, chatgpt_url as _gpt_url, recent_receipt as _gpt_recent, extract_major_trend as _gpt_extract_major_trend, MAJOR_TREND_REVISION as _gpt_mt_revision
+from superbrain_gpt_handoff import build_row as _gpt_build_row, publish as _gpt_publish, chatgpt_url as _gpt_url, recent_receipt as _gpt_recent, extract_major_trend as _gpt_extract_major_trend, MAJOR_TREND_REVISION as _gpt_mt_revision, POLICY as _gpt_policy_version, VERSION as _gpt_prompt_revision, LEGACY_JOURNEY as _gpt_legacy_journey
 from superbrain_intelligence_history import _mj_verified_live_odme
 from superbrain_market_sessions import session_status, last_session_snapshot
 from superbrain_intelligence_history import (
@@ -38,26 +38,41 @@ from superbrain_intelligence_history import (
     read_odme_snapshot_history, interpret_historical_context, formulate_market_outlook,
 )
 
-# The old core constant remains the producer/EDGE policy compatibility contract.
-# The new effective trading/commentary rulebook is a distinct verified version.
+# The older journey and EDGE constants are transport/legacy compatibility only.
+# The authoritative policy is the current SUPERBRAIN_RULES Sheet, verified below.
 CORE_RULEBOOK_VERSION = _sj.CORE_VERSION
-RULEBOOK_VERSION = _sj.VERSION
+LEGACY_JOURNEY_VERSION = _sj.VERSION
+RULEBOOK_VERSION = _gpt_policy_version
 
 
 def _sb_rulebook_gate(store: Any) -> Dict[str, Any]:
-    """Fail closed on old app policy, missing live policy, or metadata mismatch."""
-    if _edge_policy_version != CORE_RULEBOOK_VERSION:
-        return {'ok':False,'reason':'Existing EDGE producer compatibility version differs.'}
+    """Verify the current single-tab locked rulebook; never run old policy as V5."""
+    if _edge_policy_version != CORE_RULEBOOK_VERSION or LEGACY_JOURNEY_VERSION != _gpt_legacy_journey:
+        return {'ok':False,'reason':'Existing app evidence transport compatibility differs.'}
     try:
-        core=store.sheet.values_get("'SUPERBRAIN_RULES'!R2:S2").get('values') or []
-        policy=store.sheet.values_get("'SUPERBRAIN_RULES'!R34:S50").get('values') or []
-        meta=store.sheet.values_get("'SB_RULE_METADATA'!H34:I50").get('values') or []
-        markers=store.sheet.values_get("'SUPERBRAIN_RULES'!L34:L42").get('values') or []
-        ok=(core==[['LOCKED',CORE_RULEBOOK_VERSION]] and len(policy)==17 and all(r==['LOCKED',RULEBOOK_VERSION] for r in policy)
-            and len(meta)==17 and all(r==[RULEBOOK_VERSION,'LOCKED'] for r in meta)
-            and len(markers)==9 and all(r and RULEBOOK_VERSION in str(r[0]) for r in markers)
-            and _gpt_mt_revision in str(markers[0][0]))
-        return {'ok':ok,'version':RULEBOOK_VERSION if ok else 'UNVERIFIED','state':'LOCKED' if ok else 'PAUSE','reason':'' if ok else 'Current effective journey policy or metadata not verified.'}
+        rows=store.sheet.values_get("'SUPERBRAIN_RULES'!A1:Z201").get('values') or []
+        if not rows:
+            return {'ok':False,'reason':'Current rulebook is empty.'}
+        header=rows[0]
+        required=('Rule ID','Rule / Action','Status','RULEBOOK_VERSION','Priority','Applies To',
+                  'Stage','Rule Type','Required Data','On Fail')
+        if any(header.count(k)!=1 for k in required):
+            return {'ok':False,'reason':'Current rulebook metadata columns are missing or ambiguous.'}
+        idx={k:header.index(k) for k in required}
+        def cell(row,k):
+            i=idx[k];return str(row[i]).strip() if i<len(row) else ''
+        rules=[r for r in rows[1:] if any(str(v).strip() for v in r)]
+        ids=[cell(r,'Rule ID') for r in rules]
+        versions={cell(r,'RULEBOOK_VERSION') for r in rules}
+        mandatory={'VERSION_GATE','DATA_AUTHORITY','CAMPAIGN_RECORD','CAMPAIGN_RISK','GPT_PROTOCOL',
+                   'MARKET_STORY','PRICE_JOURNEY','PRICE_MAP','ACTION_PRESENTATION','GPT_EVENT_RISK'}
+        # This release expects the verified 97-row V5 layout. Future versions require revalidation.
+        ok=(len(rules)==97 and len(set(ids))==97 and mandatory.issubset(ids)
+            and versions=={RULEBOOK_VERSION} and all(cell(r,'Status')=='LOCKED' for r in rules)
+            and all(all(cell(r,k) for k in required) for r in rules))
+        version=next(iter(versions)) if len(versions)==1 else 'UNVERIFIED'
+        return {'ok':ok,'version':version,'state':'LOCKED' if ok else 'PAUSE',
+                'reason':'' if ok else 'Current locked rulebook version, rule count or metadata does not match this handoff release.'}
     except Exception as exc:
         return {'ok':False,'reason':'Cannot verify current locked rulebook: '+type(exc).__name__}
 
@@ -3459,7 +3474,7 @@ def _sb_record_user_confirmed_trade(
         'entry_readiness_at_recording':'USER_EXECUTED_NOT_RULE_APPROVED_BY_RECORDING','origin_setup_name':'USER_RECORDED_TRADE',
         'origin_setup_direction':direct,'manual_entry_note':str(thesis or '').strip(),'management_family':'PRIMARY_CAMPAIGN_MANAGEMENT',
         'management_revision':0,'current_exposure_source':'USER_CONFIRMED_ANYTIME','recorded_at':now,
-        'rulebook_version_at_recording':RULEBOOK_VERSION,'policy_revision':_cp.POLICY,'campaign_plan':campaign_plan,
+        'rulebook_version_at_recording':LEGACY_JOURNEY_VERSION,'policy_revision':_cp.POLICY,'campaign_plan':campaign_plan,
         'actual_entry_price':fill,'actual_entry_quantity':qty,'manual_entry_price_source':'USER_CONFIRMED_REFERENCE' if ref is not None else 'NOT_AVAILABLE'}
     if contract_type in ('CE','PE'):
         md.update(option_entry_premium=fill,option_entry_premium_source='USER_CONFIRMED_ACTUAL_FILL',active_option_entry_premium=fill,active_option_entry_premium_source='USER_CONFIRMED_ACTUAL_FILL')
@@ -4403,6 +4418,9 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
         if packet.get('_scan_failed') or not packet.get('_gpt_scan_id'):
             st.caption('Ask GPT: scan again to prepare a verified handoff.')
             return
+        if packet.get('_gpt_scan_policy_version')!=RULEBOOK_VERSION:
+            st.caption('Ask GPT: scan again under the current verified rulebook.')
+            return
         if packet.get('_gpt_campaign_changed'):
             st.caption('Ask GPT: scan again; recorded campaign exposure or protection changed after this scan.')
             return
@@ -4421,7 +4439,9 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                         'range_move','hvn','lvn','key_strikes','commentary','final_action','hero_action',
                         'premium_alert','itm_caution','path_risk','ce_action','pe_action','future_ltp',
                         'future_symbol','future_expiry','future_feed_time','future_trade_time',
-                        'future_mapping_reason','option_expiry_used_for_mapping','anchor_snapshot_ts')
+                        'future_mapping_reason','option_expiry_used_for_mapping','anchor_snapshot_ts',
+                        'expansion_direction','expansion_risk','expansion_severity','directional_expansion',
+                        'directional_bias','expansion_state')
                 summary={k:live[k] for k in fields if k in live}
                 option_enabled=bool((packet.get('mapping') or {}).get('odme_scan_enabled'))
                 active=[t for t in packet.get('open_trades') or [] if str(t.get('status','ACTIVE')).upper() not in {'CLOSED','EXIT','TARGET','INVALIDATED','EXPIRED','CANCELLED'}]
@@ -4464,7 +4484,9 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                     else:summary['hedge_quote_status']='CHAIN_EVIDENCE_TOO_LARGE_USE_EXACT_VERIFIED_QUOTES_ONLY'
                 row=_gpt_build_row(packet,rulebook_version=RULEBOOK_VERSION,edge=edge,
                     edge_live=_edge_live_ok(packet),odme_summary=summary,
-                    assessment=_sj_current_assessment(packet) if option_enabled and _sj_verified_odme(packet) else {},
+                    # Raw ODME fields/commentary above are source evidence; the legacy
+                    # app's inferred expansion assessment is not V5 source authority.
+                    assessment={},
                     level_map=_sb_combined_level_ladder(_sj_exact_odme_packet(packet),packet.get('analysis') or {}) if option_enabled and _sj_verified_odme(packet) else {},
                     entries=packet.get('_gpt_entry_reference') or [],
                     campaigns={'trades':active,'app_management':packet.get('_gpt_campaign_reference') or []},
@@ -4473,10 +4495,13 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                              'trend':packet.get('_sb_trend'),'trend_tf':packet.get('_sb_trend_tf'),
                              'trend_observed_at':packet.get('_sb_trend_at'),'market_scan_id':packet.get('_sj_market_scan_id'),
                              'core_compatibility_version':CORE_RULEBOOK_VERSION,'effective_rulebook_version':RULEBOOK_VERSION,
+                             'legacy_journey_compatibility_version':LEGACY_JOURNEY_VERSION,
+                             'app_level_map_is_reference_only':True,
                              'execution_ledger':packet.get('_sj_ledger') or {}},
                     strikes=_sb_live_option_strikes(packet) if option_enabled else [])
                 packet['_gpt_prompt']=_gpt_publish(store,row)
                 packet['_gpt_receipt_status']=row[9]
+                packet['_gpt_prompt_revision']=_gpt_prompt_revision
             except Exception as exc:
                 st.caption('Ask GPT handoff unavailable ('+type(exc).__name__+'). Scan again to retry.')
                 return
@@ -4570,7 +4595,8 @@ def _sj_render_trend(packet,ctx):
         _gpt_recent(packet.get('_gpt_completed_at'))))
     packet['_sb_trend']=mt['trend'];packet['_sb_trend_tf']=mt['tf'];packet['_sb_trend_at']=mt['observed_at']
     # Never expose an old manually selected receipt surviving an app hot reload.
-    if packet.get('_gpt_prompt') and packet.get('_sj_auto_trend_revision')!=_gpt_mt_revision:
+    if packet.get('_gpt_prompt') and (packet.get('_sj_auto_trend_revision')!=_gpt_mt_revision
+                                      or packet.get('_gpt_prompt_revision')!=_gpt_prompt_revision):
         packet['_scan_failed']=True
         packet.pop('_gpt_prompt',None);packet.pop('_gpt_receipt_status',None)
     packet['_sj_auto_trend_revision']=_gpt_mt_revision
@@ -4777,6 +4803,7 @@ def render_public_superbrain() -> None:
                 fresh_packet=prepare_superbrain_scan(store,instrument)
                 fresh_packet['_gpt_scan_id']=uuid.uuid4().hex
                 fresh_packet['_gpt_completed_at']=datetime.now(timezone.utc).isoformat()
+                fresh_packet['_gpt_scan_policy_version']=current_gate['version']
                 st.session_state.public_superbrain_last=fresh_packet
             except Exception as exc:
                 prior = st.session_state.get('public_superbrain_last')
@@ -5757,7 +5784,7 @@ def _batch_instrument_summary(instrument: str, expiry: str, outcome: Dict[str, A
     cards = result.get("cards", {}) or {}
     path = result.get("path_risk", {}) or {}
 
-    expansion = float(scores.get("Expansion", 0) or 0)
+    expansion = _sb_num(scores.get("Expansion"))
     ce_wall = result.get("ce_wall")
     pe_wall = result.get("pe_wall")
     safer_ce = result.get("safer_sell_ce")
@@ -5790,7 +5817,7 @@ def _batch_instrument_summary(instrument: str, expiry: str, outcome: Dict[str, A
         (
             f"Market: {_fmt_num(outcome.get('future_ltp') or result.get('spot'), 2)}"
             f" | POC {_fmt_num(poc, 0)} {poc_arrow}"
-            f" | Expansion {_expansion_label(expansion)}"
+            f" | Expansion score band {_expansion_label(expansion) if expansion is not None else 'unavailable'}"
         ),
         f"CE: Wall {_fmt_num(ce_wall, 0)} {ce_arrow} | Safer {_fmt_num(safer_ce, 0)}",
         f"PE: Wall {_fmt_num(pe_wall, 0)} {pe_arrow} | Safer {_fmt_num(safer_pe, 0)}",
@@ -5799,7 +5826,7 @@ def _batch_instrument_summary(instrument: str, expiry: str, outcome: Dict[str, A
     if read_text:
         lines.append(f"Read: {read_text}")
     if action:
-        lines.append(f"Action: {action}")
+        lines.append(f"ODME native read (not trade approval): {action}")
     return "\n".join(lines)
 
 
@@ -5841,7 +5868,28 @@ def _run_enabled_batch_scan() -> Dict[str, Any]:
                 expiry,
                 save_only_if_changed=True,
             )
-            blocks.append(f"{instrument} | {expiry} | Scan completed | usable OI: {outcome.get('usable', 'unverified')} | saved: {outcome.get('saved')}")
+            # Restore the pre-existing compact native ODME commentary only here.
+            # Do not rescan, change expiry, or fall back to a saved result.
+            status_line=f"{instrument} | {expiry} | Scan completed | usable OI: {outcome.get('usable', 'unverified')} | saved: {outcome.get('saved')}"
+            result=outcome.get('result') or {}
+            meta=outcome.get('meta') or {}
+            import re
+            unfetched=re.search(r'\bunfetched=(\d+)\b',str(meta.get('notes') or ''))
+            verified=(bool(result) and not result.get('error') and bool(meta.get('ts'))
+                      and str(meta.get('instrument') or '').upper()==instrument
+                      and str(meta.get('expiry') or '')==expiry
+                      and (_sb_num(outcome.get('usable')) or 0)>=10
+                      and (_sb_num(outcome.get('contracts')) or 0)>0
+                      and (_sb_num(outcome.get('future_ltp')) or 0)>0
+                      and unfetched is not None and int(unfetched.group(1))==0)
+            if verified:
+                try:
+                    blocks.append(_batch_instrument_summary(instrument,expiry,outcome))
+                except Exception as render_error:
+                    # A formatting failure cannot turn a completed scan/save into a failed scan.
+                    blocks.append(status_line+'\nODME commentary unavailable: '+type(render_error).__name__)
+            else:
+                blocks.append(status_line+'\nODME commentary unavailable: complete same-scan data not verified.')
             details.append(
                 f"{instrument}: OK; changed={outcome.get('changed')} saved={outcome.get('saved')}"
             )
@@ -5863,7 +5911,7 @@ def _run_enabled_batch_scan() -> Dict[str, Any]:
 
 def render_manual_batch_scan(key_suffix: str) -> None:
     st.subheader("Manual Scan All")
-    st.caption("Scans every instrument with Enable Scan switched on, saves changed ODME state, and shows scan status here.")
+    st.caption("Scans every instrument with Enable Scan switched on, saves changed ODME state, and shows native ODME commentary for verified results only. Not SuperBrain trade authorisation.")
     if st.button("Scan All Enabled", type="primary", use_container_width=True, key=f"manual_scan_all_{key_suffix}"):
         with st.spinner("Automatic Angel login → scanning enabled instruments..."):
             try:
