@@ -8,8 +8,8 @@ from datetime import date, datetime, timezone
 from urllib.parse import urlencode
 
 # Same 16-column transport schema; new prompt/policy identity.
-VERSION = 'SB_GPT_COMMENTARY_20261208_V5'
-POLICY = 'SB_SUPERBRAIN_20261208_V5'
+VERSION = 'SB_GPT_COMMENTARY_20261208_V6'
+POLICY = 'SB_SUPERBRAIN_20261208_V6'
 LEGACY_JOURNEY = 'SB_JOURNEY_20261206_V3'
 CORE = 'SB_EDGE_ODME_20261022_V2'
 TAB = 'SB_GPT_SCAN'
