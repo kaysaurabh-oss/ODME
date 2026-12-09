@@ -883,32 +883,132 @@ def reconstruct_saved_result(current_summary: Dict[str, Any], previous_summary: 
     }
 
 
-def _source_expansion_assessment(scores: Dict[str, int], poc_card: Dict[str, Any], *, anchor_available: bool) -> Dict[str, Any]:
-    """Expose the existing ODME expansion read without reconstructing direction.
+def _expansion_band(score: int) -> str:
+    """Existing ODME severity bands, shared by aggregate and side evidence."""
+    return "HIGH" if score >= 75 else "ELEVATED" if score >= 55 else "WATCH" if score >= 35 else "LOW"
 
-    Severity uses the established ODME display score bands. Direction comes
-    only from the engine's explicit POC expansion state, never from tilt,
-    directional score imbalance, magnet pull or generic commentary. A material
-    score with no explicit direction is UNKNOWN, not NONE or low risk.
+
+def _source_expansion_assessment(
+    scores: Dict[str, int], poc_card: Dict[str, Any], *, anchor_available: bool,
+    current_keys: Dict[str, Dict[str, float]], previous_keys: Dict[str, Dict[str, float]],
+    spot: float, previous_spot: float, ce_wall: float, pe_wall: float,
+    previous_ce_wall: float, previous_pe_wall: float,
+) -> Dict[str, Any]:
+    """Independent source-owned expansion direction, not a POC location label.
+
+    Keep aggregate scores/cards intact. Reuse existing spot-adjusted event tags
+    and expansion points, attributing only explicit premium stress / writer
+    failure to the threatened CE (upside) or PE (downside) side. Never infer
+    expansion from bullish/bearish score imbalance, tilt, magnet pull or
+    migration alone. The existing severity bands apply independently by side;
+    aggregate risk must not upgrade a weaker directional signal.
+
+    Only like-for-like ATM/OTM contracts with usable current and previous OI
+    and premiums count. A newly included key strike is not a zero-OI baseline.
+    Missing comparison at either active wall, conflicting material side risk,
+    or a stressed opposing wall leaves direction unresolved. POC proximity
+    does not suppress an otherwise corroborated directional expansion read.
     """
     score = scores["Expansion"]
-    band = "HIGH" if score >= 75 else "ELEVATED" if score >= 55 else "WATCH" if score >= 35 else "LOW"
+    band = _expansion_band(score)
     state = str(poc_card.get("state", ""))
-    explicit = {"Upside expansion risk": "UPSIDE", "Downside expansion risk": "DOWNSIDE"}
+    tags = {
+        "CE": {"ce_stress", "ce_abnormal", "ce_failure", "stress", "failure"},
+        "PE": {"pe_trap", "pe_stress", "pe_failure", "stress", "failure"},
+    }
+    # Use exactly matched strike/side observations. The legacy compact keys
+    # are rounded strings, so verify numeric strike identity as well.
+    valid_current, valid_previous = {}, {}
+    for key, cur in current_keys.items():
+        prev = previous_keys.get(key)
+        if not isinstance(cur, dict) or not isinstance(prev, dict):
+            continue
+        level = _safe_float(cur.get("strike"), _safe_float(key))
+        old_level = _safe_float(prev.get("strike"), _safe_float(key))
+        if not np.isfinite(level) or not np.isfinite(old_level) or level <= 0 or level != old_level:
+            continue
+        valid_current[key], valid_previous[key] = cur, prev
+    comparable = _actionable_matrix(_build_matrix(valid_current, valid_previous, spot, previous_spot), spot)
+    # Filter missing/zero/nonfinite premium or OI on either snapshot. Those
+    # cannot establish an observed premium/OI transition for this assessment.
+    if not comparable.empty:
+        valid_pairs = set()
+        for key, cur in valid_current.items():
+            prev = valid_previous[key]
+            level = _safe_float(cur.get("strike"), _safe_float(key))
+            for side in ("ce", "pe"):
+                observations = [_safe_float(row.get(f"{side}_{field}"))
+                                for row in (cur, prev) for field in ("oi", "ltp")]
+                if all(np.isfinite(v) and v > 0 for v in observations):
+                    valid_pairs.add((level, side.upper()))
+        comparable = comparable[comparable.apply(
+            lambda row: (row["strike"], row["side"]) in valid_pairs, axis=1)].copy()
+
+    side_scores = {"CE": 0, "PE": 0}
+    side_counts = {"CE": 0, "PE": 0}
+    for side in ("CE", "PE"):
+        stress = _rows_for_side(comparable, side, list(tags[side]))
+        side_scores[side] = max(0, min(100, _sum_col(stress, "expansion_pts")))
+        side_counts[side] = len(stress)
+    ce_active = _get_strike_row(comparable, ce_wall, "CE")
+    pe_active = _get_strike_row(comparable, pe_wall, "PE")
+    ce_prior = _get_strike_row(comparable, previous_ce_wall, "CE")
+    pe_prior = _get_strike_row(comparable, previous_pe_wall, "PE")
+    ce_wall_stress = str(ce_active.get("action_tag", "")) in tags["CE"]
+    pe_wall_stress = str(pe_active.get("action_tag", "")) in tags["PE"]
+    # A migrated wall can corroborate stress at its prior level, but cannot
+    # create a directional risk on its own. Retain this as diagnostic evidence.
+    ce_prior_stress = str(ce_prior.get("action_tag", "")) in tags["CE"]
+    pe_prior_stress = str(pe_prior.get("action_tag", "")) in tags["PE"]
+    up, down = side_scores["CE"], side_scores["PE"]
+    direction, risk = "UNKNOWN", band
     if not anchor_available or state == "Observation mode" or not state:
-        direction, risk = "UNKNOWN", "UNKNOWN"
+        risk, reason = "UNKNOWN", "NO_COMPARABLE_ANCHOR"
+    elif not ce_active or not pe_active:
+        reason = "ACTIVE_WALL_COMPARISON_MISSING"
+    elif up >= 55 and down >= 55:
+        reason = "MATERIAL_STRESS_BOTH_SIDES"
+    elif up >= 55 and not pe_wall_stress:
+        direction, risk, reason = "UPSIDE", _expansion_band(up), "CE_STRESS_WITHOUT_MATERIAL_PE_CONFLICT"
+    elif down >= 55 and not ce_wall_stress:
+        direction, risk, reason = "DOWNSIDE", _expansion_band(down), "PE_STRESS_WITHOUT_MATERIAL_CE_CONFLICT"
+    elif up >= 55 or down >= 55:
+        reason = "OPPOSING_ACTIVE_WALL_STRESS"
+    elif band in {"HIGH", "ELEVATED"}:
+        reason = "AGGREGATE_RISK_WITHOUT_MATERIAL_DIRECTION"
+    elif up >= 35 and down < 35 and not pe_wall_stress:
+        direction, risk, reason = "UPSIDE", "WATCH", "CE_STRESS_WATCH"
+    elif down >= 35 and up < 35 and not ce_wall_stress:
+        direction, risk, reason = "DOWNSIDE", "WATCH", "PE_STRESS_WATCH"
+    elif band == "LOW" and not ce_wall_stress and not pe_wall_stress and up < 35 and down < 35:
+        direction, reason = "NONE", "NO_MATERIAL_EXPANSION_EVIDENCE"
     else:
-        direction = explicit.get(state, "NONE" if score < 35 else "UNKNOWN")
-        risk = band
+        reason = "DIRECTION_UNRESOLVED"
     return {
         "source": "ODME_ENGINE",
         "expansion_direction": direction,
         "expansion_risk": risk,
         "expansion_score": score,
         "expansion_score_band": band,
-        "expansion_direction_source": "POC_CARD_STATE",
+        "expansion_direction_source": "MATCHED_SIDE_STRESS_FAILURE",
         "poc_state": state,
         "anchor_available": anchor_available,
+        "expansion_assessment_reason": reason,
+        "upside_expansion_score": up,
+        "downside_expansion_score": down,
+        "upside_expansion_band": _expansion_band(up),
+        "downside_expansion_band": _expansion_band(down),
+        "ce_stress_observations": side_counts["CE"],
+        "pe_stress_observations": side_counts["PE"],
+        "ce_active_wall_comparable": bool(ce_active),
+        "pe_active_wall_comparable": bool(pe_active),
+        "ce_active_wall_tag": str(ce_active.get("action_tag", "")),
+        "pe_active_wall_tag": str(pe_active.get("action_tag", "")),
+        "ce_wall_migration": _movement(ce_wall, previous_ce_wall),
+        "pe_wall_migration": _movement(pe_wall, previous_pe_wall),
+        "ce_prior_wall_stress": ce_prior_stress,
+        "pe_prior_wall_stress": pe_prior_stress,
+        "comparable_observations": len(comparable),
     }
 
 
@@ -1009,6 +1109,9 @@ def analyze_odme(chain_df: pd.DataFrame, instrument: str, manual_spot: float | N
     assessment = _source_expansion_assessment(
         scores, poc_card,
         anchor_available=bool(prev_spot > 0 and prev_keys and poc_move != "first snapshot"),
+        current_keys=key_strikes, previous_keys=prev_keys,
+        spot=spot, previous_spot=prev_spot, ce_wall=ce_wall, pe_wall=pe_wall,
+        previous_ce_wall=prev_ce_wall, previous_pe_wall=prev_pe_wall,
     )
     ce_wall_card = _wall_card("CE", ce_wall, prev_ce_wall, ce_move, matrix)
     pe_wall_card = _wall_card("PE", pe_wall, prev_pe_wall, pe_move, matrix)
