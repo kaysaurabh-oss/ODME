@@ -4484,9 +4484,9 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                     else:summary['hedge_quote_status']='CHAIN_EVIDENCE_TOO_LARGE_USE_EXACT_VERIFIED_QUOTES_ONLY'
                 row=_gpt_build_row(packet,rulebook_version=RULEBOOK_VERSION,edge=edge,
                     edge_live=_edge_live_ok(packet),odme_summary=summary,
-                    # Raw ODME fields/commentary above are source evidence; the legacy
-                    # app's inferred expansion assessment is not V5 source authority.
-                    assessment={},
+                    # Transport only the same-scan assessment supplied by ODME.
+                    # build_row applies its existing matching-expiry/completeness gate.
+                    assessment=live.get('assessment', {}) if isinstance(live.get('assessment'), dict) else {},
                     level_map=_sb_combined_level_ladder(_sj_exact_odme_packet(packet),packet.get('analysis') or {}) if option_enabled and _sj_verified_odme(packet) else {},
                     entries=packet.get('_gpt_entry_reference') or [],
                     campaigns={'trades':active,'app_management':packet.get('_gpt_campaign_reference') or []},

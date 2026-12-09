@@ -883,6 +883,35 @@ def reconstruct_saved_result(current_summary: Dict[str, Any], previous_summary: 
     }
 
 
+def _source_expansion_assessment(scores: Dict[str, int], poc_card: Dict[str, Any], *, anchor_available: bool) -> Dict[str, Any]:
+    """Expose the existing ODME expansion read without reconstructing direction.
+
+    Severity uses the established ODME display score bands. Direction comes
+    only from the engine's explicit POC expansion state, never from tilt,
+    directional score imbalance, magnet pull or generic commentary. A material
+    score with no explicit direction is UNKNOWN, not NONE or low risk.
+    """
+    score = scores["Expansion"]
+    band = "HIGH" if score >= 75 else "ELEVATED" if score >= 55 else "WATCH" if score >= 35 else "LOW"
+    state = str(poc_card.get("state", ""))
+    explicit = {"Upside expansion risk": "UPSIDE", "Downside expansion risk": "DOWNSIDE"}
+    if not anchor_available or state == "Observation mode" or not state:
+        direction, risk = "UNKNOWN", "UNKNOWN"
+    else:
+        direction = explicit.get(state, "NONE" if score < 35 else "UNKNOWN")
+        risk = band
+    return {
+        "source": "ODME_ENGINE",
+        "expansion_direction": direction,
+        "expansion_risk": risk,
+        "expansion_score": score,
+        "expansion_score_band": band,
+        "expansion_direction_source": "POC_CARD_STATE",
+        "poc_state": state,
+        "anchor_available": anchor_available,
+    }
+
+
 def analyze_odme(chain_df: pd.DataFrame, instrument: str, manual_spot: float | None = None, previous_summary: Dict[str, Any] | None = None) -> Dict[str, Any]:
     previous_summary = previous_summary or {}
     strikes, meta = build_strike_table(chain_df, instrument, manual_spot)
@@ -977,6 +1006,10 @@ def analyze_odme(chain_df: pd.DataFrame, instrument: str, manual_spot: float | N
     final_action = _final_action(tilt, ce_action, pe_action, scores, spot, poc, poc_move)
 
     poc_card = _poc_card(spot, poc, pe_wall, ce_wall, poc_move, ce_defence, ce_stress, ce_failure, pe_support, pe_stress, pe_failure)
+    assessment = _source_expansion_assessment(
+        scores, poc_card,
+        anchor_available=bool(prev_spot > 0 and prev_keys and poc_move != "first snapshot"),
+    )
     ce_wall_card = _wall_card("CE", ce_wall, prev_ce_wall, ce_move, matrix)
     pe_wall_card = _wall_card("PE", pe_wall, prev_pe_wall, pe_move, matrix)
     safer_ce_card = _safer_card("CE", safer_ce, prev_safer_ce, ce_move, matrix)
@@ -1026,6 +1059,7 @@ def analyze_odme(chain_df: pd.DataFrame, instrument: str, manual_spot: float | N
         "safer_sell_ce": safer_ce,
         "safer_sell_pe": safer_pe,
         "scores": scores,
+        "assessment": assessment,
         "poc_move": poc_move,
         "ce_wall_move": ce_move,
         "pe_wall_move": pe_move,
