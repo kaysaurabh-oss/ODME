@@ -177,7 +177,8 @@ def _compact_odme(row: Dict[str, Any]) -> Dict[str, Any]:
         "snapshot_id", "ts", "instrument", "exchange", "expiry", "spot",
         "option_poc", "value_area_low", "value_area_high", "ce_wall", "pe_wall",
         "ce_wall_shift", "pe_wall_shift", "poc_shift", "range_shift",
-        "bullish_score", "bearish_score", "range_score", "expansion_score",
+        "bullish_score", "bearish_score", "range_score",
+        "upside_expansion_band", "downside_expansion_band", "upside_expansion_score", "downside_expansion_score",
         "odme_tilt", "safer_sell_ce", "active_ce_wall", "safer_sell_pe",
         "active_pe_wall", "usable_oi_count", "source",
     ]

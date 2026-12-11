@@ -9,6 +9,8 @@ from urllib.parse import urlencode
 
 # Same 16-column transport schema; new prompt/policy identity.
 VERSION = 'SB_GPT_COMMENTARY_20261208_V6'
+# Separate UI cache revision; keep the locked Sheet transport version unchanged.
+PROMPT_REVISION = VERSION + '_DIRECTIONAL_AUDIT_R1'
 POLICY = 'SB_SUPERBRAIN_20261208_V6'
 LEGACY_JOURNEY = 'SB_JOURNEY_20261206_V3'
 CORE = 'SB_EDGE_ODME_20261022_V2'
@@ -209,12 +211,25 @@ def prompt_for(row):
         'Apply the current Sheet universal and HARD_GATE rules first, then only applicable independent branches. '
         'The app is an evidence transport, not analytical or trading authority. READY is not a trade approval; '
         'legacy app fields and compatibility tags are not policy. Never infer explicit directional expansion from a score or tilt. '
+        'When the current locked rules support independent expansion bands, read the explicit ODME upside_expansion_band and downside_expansion_band; never substitute the retired aggregate score. '
         'Use the exact current locked commentary presentation (MARKET_STORY, PRICE_JOURNEY, PRICE_MAP, ACTION_PRESENTATION, GPT_EVENT_RISK): '
         'Market Story; Expected Price Journey (Most Likely, Counterattack); Price Map; '
         'Campaign Management Action (conditional under the rules); New Recommended Actions (Structural, Non-Arrival, Scalping as applicable); '
         'ODME Commentary (options-enabled only, directional bias and expansion only); Event Risk. '
         'Be concise and natural; follow the Sheet for all eligibility, omissions, freshness, evidence and risk requirements. '
-        'No invented data, no manual Major Trend, no automatic scans, orders, recordings, stop changes or monitoring. '
+        'MANDATORY VERDICT AUDIT: On EVERY user-initiated scan commentary, including no-trade, blocked, incomplete and closed-session verdicts, '
+        'and on each material reassessment, append an immutable thesis/verdict snapshot to SB_GPT_VERDICT_AUDIT in ODME_Angel_Memory '
+        '(https://docs.google.com/spreadsheets/d/14kiqCPXDI_K33HZV8b1-wYvoStqNx9JvXGHibNY77SA/edit#gid=173624115) '
+        'under the current locked PRICE_JOURNEY audit protocol AUDIT_PROTOCOL_20261209_R1. '
+        'Save the exact final user-visible Most Likely and Counterattack (alternate route) paragraphs and complete My trader\'s view (independent trader call), '
+        'including the separate campaign trader view when applicable, verbatim in the existing most_likely, counterattack and trader_view fields. '
+        'Include the required provenance, exact receipt/market scan ID, current rulebook version, verified EDGE bar/TF/price, expiry, '
+        'evidence status and actual UTC recording time; leave unavailable fields unverified, never invent them. '
+        'Reuse an identical verified verdict rather than duplicate it; append a new row for a material change, never overwrite historical verdicts. '
+        'Read back the saved row including all three verbatim text fields before reporting success. '
+        'After Event Risk append the required audit saved or failure footer. This is explicit authorisation for commentary audit only, '
+        'not permission to record trades or execute actions; no additional confirmation is required. Follow the current Sheet audit protocol. '
+        'No invented data, no manual Major Trend, no automatic scans, orders, trade/action recordings, stop changes or monitoring. '
         'If evidence is missing or stale, state material limitations and withhold only affected authorisation as the rules require.'
     )
 

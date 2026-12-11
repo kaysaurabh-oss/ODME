@@ -5,6 +5,7 @@ No AURORA/STRUCTURE/LIQUIDITY feed is consumed by this module.
 """
 from __future__ import annotations
 from typing import Any, Dict, List, Optional
+from odme_expansion import adverse_expansion, expansion_known
 
 RULEBOOK_VERSION = "SB_EDGE_ODME_20261022_V2"
 
@@ -20,18 +21,6 @@ def direction(v: Any) -> str:
 
 def option_direction(option_type: str) -> str:
     return 'BULLISH' if str(option_type).upper() == 'PE' else 'BEARISH'
-
-
-def adverse_expansion(assessment: Dict[str, Any], option_type: str) -> bool:
-    """Hard ODME risk exception: a material expansion in the trade's adverse direction.
-
-    The ODME packet's expansion_score alone cannot identify direction. Require
-    its expansion_direction to explicitly oppose the proposed trade.
-    """
-    opposite = 'BEARISH' if option_type.upper() == 'PE' else 'BULLISH'
-    exp_dir = str(assessment.get('expansion_direction') or '').upper()
-    matching = ('DOWNSIDE' in exp_dir and opposite == 'BEARISH') or ('UPSIDE' in exp_dir and opposite == 'BULLISH')
-    return matching and str(assessment.get('expansion_risk') or '').upper() in {'ELEVATED','HIGH'}
 
 
 def rank_for_aurora(option_type: str, of_control: str, odme_direction: str, aurora_direction: str) -> Optional[int]:
@@ -61,6 +50,8 @@ def entry_matrix(option_type: str, of_control: str, odme_assessment: Dict[str, A
         return {'status':'WAIT','reason':'EDGE/ODME structural map is incomplete or stale.','choices':{}}
     if adverse_expansion(odme_assessment,opt):
         return {'status':'AVOID','reason':'ODME reports material adverse expansion risk against this short option.','choices':{}}
+    if not expansion_known(odme_assessment):
+        return {'status':'WAIT','reason':'Directional expansion evidence unavailable.','choices':{}}
     od = odme_assessment.get('direction','NEUTRAL')
     choices:Dict[str,Any]={}
     for aurora in ('BULLISH','NEUTRAL','BEARISH'):

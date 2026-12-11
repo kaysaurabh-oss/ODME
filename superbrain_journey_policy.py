@@ -7,6 +7,7 @@ import math
 from datetime import datetime
 from collections import defaultdict
 from statistics import median
+from odme_expansion import expansion_view, expansion_known, adverse_expansion
 
 VERSION='SB_JOURNEY_20261206_V3'
 CORE_VERSION='SB_EDGE_ODME_20261022_V2'
@@ -91,7 +92,7 @@ def fmt_zone(z):
 
 def forecast(ctx,trend,odme=None,tape=(),events=(),healthy=False,option_enabled=False):
     """Legacy V2 helper; unused in V3 and not a V3 policy implementation."""
-    t=up(trend);px=num(ctx.get('price'));zs=zones(ctx);row=ctx.get('row') or {};odme=odme or {};of=direction(row.get('exec_of'));op=direction(odme.get('direction'));exp=direction(odme.get('expansion_direction'));sev=up(odme.get('expansion_risk'))
+    t=up(trend);px=num(ctx.get('price'));zs=zones(ctx);row=ctx.get('row') or {};odme=odme or {};of=direction(row.get('exec_of'));op=direction(odme.get('direction'));assessment=expansion_view(odme);exp=direction(assessment.get('expansion_direction'));sev=up(assessment.get('expansion_risk'))
     progress,step,net=tape_progress(ctx,tape);td=direction(t)
     roles=[r for r in (ctx.get('defender') or {},ctx.get('challenger') or {}) if r and up(r.get('state')) not in BAD]
     defender=next((r for r in roles if up(r.get('role'))=='DEFENDER'),{})
@@ -147,7 +148,7 @@ def forecast(ctx,trend,odme=None,tape=(),events=(),healthy=False,option_enabled=
         if not d or not z:return dict(direction=d,destination=z,travel='UNKNOWN',reaction='UNKNOWN',conviction='LOW',reaction_conviction='LOW',room=False)
         dist=max(0,z['low']-px) if d=='LONG' else max(0,px-z['high'])
         room=dist>0 and ((atr is not None and atr>0 and dist>=atr) or (step is not None and step>0 and dist>=2*step))
-        adverse=sev in {'HIGH','ELEVATED'} and exp==flip(d)
+        adverse=adverse_expansion(odme,'PE' if d=='LONG' else 'CE')
         support_count=sum(x==d for x in (ed,of,progress,op if option_enabled else ''))
         contradictions=sum(x==flip(d) for x in (ed,of,progress,op if option_enabled else ''))
         # An intervening opposite strategic boundary is relevant even when not the destination.
@@ -175,7 +176,7 @@ def forecast(ctx,trend,odme=None,tape=(),events=(),healthy=False,option_enabled=
     else:reason.append('No still-actionable confirmed FP event verified; no new accumulation signal.')
     if progress:reason.append(f"Observed contiguous same-TF closes progress {progress.lower()} ({net:+,.2f} points).")
     else:reason.append('Effective directional price progress not established from contiguous tape.')
-    if option_enabled:reason.append(f"ODME direction {up(odme.get('direction')) or 'UNVERIFIED'}; expansion {up(odme.get('expansion_direction')) or 'UNVERIFIED'} {sev or 'UNVERIFIED'}.")
+    if option_enabled:reason.append(f"ODME direction {up(odme.get('direction')) or 'UNVERIFIED'}; expansion upside {assessment['upside_expansion_band']}, downside {assessment['downside_expansion_band']}.")
     if t=='SIDEWAYS':reason.append('Defender is default priority, not a proven reversal; origin requires correct-half evidence.')
     if not p['room']:reason.append('Remaining route room is not verified; avoid chasing.')
     if not healthy:reason.append('Historical or unavailable current EDGE; no live action.')
@@ -245,9 +246,9 @@ def hedge_candidate(option,average,of,odme,ladder,strikes,quote):
     opt=up(option);avg=num(average);expected='SHORT' if opt=='CE' else 'LONG' if opt=='PE' else ''
     fail=lambda why:dict(status='WAIT',reason=why)
     if not expected or avg is None or avg<=0:return fail('Actual underlying average/side missing.')
-    exp=direction(odme.get('expansion_direction'));sev=up(odme.get('expansion_risk'));od=direction(odme.get('direction'))
-    if sev not in {'LOW','WATCH','ELEVATED','HIGH'} or (sev in {'ELEVATED','HIGH'} and not exp):return fail('Expansion evidence unresolved.')
-    if sev in {'ELEVATED','HIGH'} and exp==flip(expected):return dict(status='AVOID',reason='Adverse HIGH/ELEVATED expansion.')
+    od=direction(odme.get('direction'))
+    if adverse_expansion(odme,opt):return dict(status='AVOID',reason='Adverse HIGH/ELEVATED expansion.')
+    if not expansion_known(odme):return fail('Expansion evidence unresolved.')
     votes=int(direction(of)==expected)+int(od==expected)
     if not votes:return fail('No alignment for sold hedge.')
     rank=1 if votes==2 else 2;groups=ladder.get('above' if opt=='CE' else 'below') or []

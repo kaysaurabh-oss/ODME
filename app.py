@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional, List
 import pandas as pd
 import superbrain_campaign_plan as _cp
 import superbrain_journey_policy as _sj
+from odme_expansion import expansion_view, expansion_known, expansion_text, adverse_expansion as _edge_adverse_expansion
 import streamlit as st
 
 from angel_connector import AngelConnector, AngelDataError, AngelSessionError, load_angel_credentials
@@ -18,7 +19,7 @@ from odme_config import APP_NAME, REFRESH_INTERVAL_SECONDS, SUPPORTED_INSTRUMENT
 from odme_engine import analyze_odme, reconstruct_saved_result
 from scan_service import run_odme_scan
 from superbrain_edge_policy import (
-    direction as _edge_direction, adverse_expansion as _edge_adverse_expansion,
+    direction as _edge_direction,
     entry_matrix as _edge_entry_matrix, protection_broken as _edge_protection_broken,
     campaign_decision as _edge_campaign_decision, option_direction as _edge_option_direction,
     cash_entry_signal as _edge_cash_entry_signal, RULEBOOK_VERSION as _edge_policy_version,
@@ -30,7 +31,7 @@ from superbrain_bridge import (
 from superbrain_edge_memory import read_edge_tape, intelligent_bias
 from superbrain_zone_forecast import read_level2_history
 from superbrain_journey_monitor import JourneyJournal, enhance_outlook
-from superbrain_gpt_handoff import build_row as _gpt_build_row, publish as _gpt_publish, chatgpt_url as _gpt_url, recent_receipt as _gpt_recent, extract_major_trend as _gpt_extract_major_trend, MAJOR_TREND_REVISION as _gpt_mt_revision, POLICY as _gpt_policy_version, VERSION as _gpt_prompt_revision, LEGACY_JOURNEY as _gpt_legacy_journey
+from superbrain_gpt_handoff import build_row as _gpt_build_row, publish as _gpt_publish, chatgpt_url as _gpt_url, recent_receipt as _gpt_recent, extract_major_trend as _gpt_extract_major_trend, MAJOR_TREND_REVISION as _gpt_mt_revision, POLICY as _gpt_policy_version, PROMPT_REVISION as _gpt_prompt_revision, LEGACY_JOURNEY as _gpt_legacy_journey
 from superbrain_intelligence_history import _mj_verified_live_odme
 from superbrain_market_sessions import session_status, last_session_snapshot
 from superbrain_intelligence_history import (
@@ -401,19 +402,16 @@ def _sb_render_odme(packet: Dict[str, Any]) -> None:
     direction = assessment.get("direction", "UNKNOWN")
     strength = assessment.get("strength", "NONE")
     control = assessment.get("control_quality", "UNKNOWN")
-    expansion_dir = assessment.get("expansion_direction", "NONE")
-    expansion_risk = assessment.get("expansion_risk", "LOW")
     expression = assessment.get("preferred_expression", "NONE")
     if direction in {"BULLISH", "BEARISH"}:
         support_text = f"{strength} SUPPORT" if strength in {"STRONG", "WEAK"} else "NO SUPPORT"
         directional_bits = [f"{direction} · {support_text}", f"{control} CONTROL"]
-        if expansion_dir != "NONE":
-            directional_bits.append(f"{expansion_dir} EXPANSION {expansion_risk}")
         if expression != "NONE":
             directional_bits.append(f"Preferred: {expression}")
         st.markdown("**Directional read:** " + " · ".join(directional_bits))
     elif direction == "NEUTRAL":
         st.markdown("**Directional read:** NEUTRAL · NO DIRECTIONAL SUPPORT")
+    st.caption(expansion_text(assessment))
     level_bits = [f"POC {_sb_fmt_level(poc)}", f"CE wall {_sb_fmt_level(ce_wall)}", f"PE wall {_sb_fmt_level(pe_wall)}", f"Safer CE {_sb_fmt_level(safe_ce)}", f"Safer PE {_sb_fmt_level(safe_pe)}"]
     if va_low not in (None, "") and va_high not in (None, ""):
         level_bits.append(f"Value area {_sb_fmt_level(va_low)}–{_sb_fmt_level(va_high)}")
@@ -1247,16 +1245,15 @@ def _sb_odme_assessment(packet: Dict[str, Any]) -> Dict[str, Any]:
     if not odme and not tilt:
         return {
             "regime": "UNKNOWN", "direction": "UNKNOWN", "strength": "NONE",
-            "control_quality": "UNKNOWN", "expansion_direction": "NONE",
-            "expansion_risk": "LOW", "preferred_expression": "NONE",
+            "control_quality": "UNKNOWN", **expansion_view({}), "preferred_expression": "NONE",
             "bullish_score": 0.0, "bearish_score": 0.0, "range_score": 0.0,
-            "expansion_score": 0.0,
         }
 
     bull = _sb_odme_score(odme, "Bullish", "bullish_score")
     bear = _sb_odme_score(odme, "Bearish", "bearish_score")
     range_score = _sb_odme_score(odme, "Range", "range_score")
-    expansion = _sb_odme_score(odme, "Expansion", "expansion_score")
+    source = ((packet.get("odme_outcome") or {}).get("result") or {}).get("assessment", {}) if packet.get("odme_live") else {}
+    expansion_fields = expansion_view(source)
 
     commentary = " ".join(str(x or "") for x in [
         _sb_first(odme, "commentary"),
@@ -1301,18 +1298,8 @@ def _sb_odme_assessment(packet: Dict[str, Any]) -> Dict[str, Any]:
         else:
             direction = "NEUTRAL"
 
-    if expansion >= 75:
-        expansion_risk = "HIGH"
-    elif expansion >= 55:
-        expansion_risk = "ELEVATED"
-    elif expansion >= 35:
-        expansion_risk = "WATCH"
-    else:
-        expansion_risk = "LOW"
-
     if direction == "BEARISH":
         directional_score, opposing_score = bear, bull
-        expansion_direction = "DOWNSIDE" if expansion >= 35 else "NONE"
         preferred_expression = "SELL CE"
         confirming_text = any(x in commentary for x in (
             "cleaner bearish condition", "ce pressure is valid", "ce selling is acceptable",
@@ -1320,7 +1307,6 @@ def _sb_odme_assessment(packet: Dict[str, Any]) -> Dict[str, Any]:
         ))
     elif direction == "BULLISH":
         directional_score, opposing_score = bull, bear
-        expansion_direction = "UPSIDE" if expansion >= 35 else "NONE"
         preferred_expression = "SELL PE"
         confirming_text = any(x in commentary for x in (
             "cleaner bullish condition", "pe pressure is valid", "pe selling is acceptable",
@@ -1328,7 +1314,6 @@ def _sb_odme_assessment(packet: Dict[str, Any]) -> Dict[str, Any]:
         ))
     else:
         directional_score = opposing_score = 0.0
-        expansion_direction = "NONE"
         preferred_expression = "NONE"
         confirming_text = False
 
@@ -1337,7 +1322,7 @@ def _sb_odme_assessment(packet: Dict[str, Any]) -> Dict[str, Any]:
         # High same-direction expansion is STRONG support even when the headline
         # regime remains MIXED / NO CLEAN EDGE. Direction must already be clear.
         if (
-            expansion >= 75
+            expansion_fields["upside_expansion_band" if direction == "BULLISH" else "downside_expansion_band"] == "HIGH"
             and directional_score >= 70
             and directional_score >= opposing_score + 25
         ) or (
@@ -1360,13 +1345,11 @@ def _sb_odme_assessment(packet: Dict[str, Any]) -> Dict[str, Any]:
         "direction": direction,
         "strength": strength,
         "control_quality": control_quality,
-        "expansion_direction": expansion_direction,
-        "expansion_risk": expansion_risk,
+        **expansion_fields,
         "preferred_expression": preferred_expression,
         "bullish_score": bull,
         "bearish_score": bear,
         "range_score": range_score,
-        "expansion_score": expansion,
     }
 
 
@@ -2725,8 +2708,6 @@ def _sb_odme_gate_text(requirement: str, packet: Dict[str, Any], satisfied: bool
     direction = str(a.get("direction") or "UNKNOWN")
     strength = str(a.get("strength") or "NONE")
     control = str(a.get("control_quality") or "UNKNOWN")
-    expansion_dir = str(a.get("expansion_direction") or "NONE")
-    expansion_risk = str(a.get("expansion_risk") or "LOW")
     expression = str(a.get("preferred_expression") or "NONE")
 
     if direction == "UNKNOWN":
@@ -2738,9 +2719,7 @@ def _sb_odme_gate_text(requirement: str, packet: Dict[str, Any], satisfied: bool
     else:
         support_phrase = "neutral / no directional support"
 
-    extras = []
-    if expansion_dir != "NONE" and expansion_risk in {"HIGH", "ELEVATED"}:
-        extras.append(f"{expansion_dir.lower()} expansion risk is {expansion_risk.lower()}")
+    extras = [expansion_text(a)]
     if expression != "NONE":
         extras.append(f"{expression} preferred")
     extras.append(f"{control.lower()} control")
@@ -3028,6 +3007,7 @@ def _sb_roll_target_check(packet: Dict[str, Any], leg: Dict[str, Any], target: A
     if aur!=required:return fail('Current same-direction manual Renko is required for replacement rank validation.')
     assessed=_sb_odme_assessment(packet)
     if _edge_adverse_expansion(assessed,opt):return fail('Current adverse expansion requires independent exit/roll review in Ask GPT; no automatic replacement.')
+    if not expansion_known(assessed):return fail('Directional expansion unavailable; no replacement.')
     lm=_sb_combined_level_ladder(packet,packet.get('analysis') or {})
     ladder=(lm.get('below') if opt=='PE' else lm.get('above')) or []
     from superbrain_edge_policy import rank_for_aurora
@@ -3876,7 +3856,9 @@ def _edge_entry_matrix_for(row: Dict[str,Any],packet: Dict[str,Any])->Dict[str,A
     lm=_sb_combined_level_ladder(packet,packet.get('analysis') or {})
     ladder=(lm.get('below') if opt=='PE' else lm.get('above')) or []
     assessment=_sb_odme_assessment(packet)
-    if str(assessment.get('regime') or '')=='UNKNOWN' or (str(assessment.get('expansion_risk') or '').upper() in ('HIGH','ELEVATED') and str(assessment.get('expansion_direction') or '').upper() not in ('UPSIDE','DOWNSIDE')):
+    if _edge_adverse_expansion(assessment,opt):
+        return {'status':'AVOID','reason':'Adverse HIGH/ELEVATED expansion against sold '+opt+'.','choices':{},'option_type':opt}
+    if str(assessment.get('regime') or '')=='UNKNOWN' or not expansion_known(assessment):
         return {'status':'WAIT','reason':'Directional expansion assessment unverified.','choices':{},'option_type':opt}
     expiry=str((packet.get('mapping') or {}).get('selected_expiry') or '')
     def listed(ot,boundary):
@@ -4016,7 +3998,7 @@ def _edge_manage_legacy_trade(packet:Dict[str,Any], trade:Dict[str,Any]) -> List
             continue
         odme_adverse=_edge_adverse_expansion(assessed,opt) if packet.get("odme_live") else False
         safer=_sb_num(_sb_first(odme,"safer_sell_pe","safe_pe") if opt=="PE" else _sb_first(odme,"safer_sell_ce","safe_ce"))
-        if not packet.get("odme_live"):
+        if not packet.get("odme_live") or (not expansion_known(assessed) and not odme_adverse):
             # A confirmed EDGE break remains a risk warning even when ODME scan failed.
             risk_rank=protected_rank if _edge_direction(of)==_edge_option_direction(opt) else max(1,protected_rank-1)
             if any(broken.get(f"l{i}") for i in range(risk_rank,protected_rank+1)):
@@ -4221,7 +4203,7 @@ def _sb_show_market_bias(packet: Dict[str, Any], ctx: Dict[str, Any], healthy: b
                     for field in ('ts','expiry','odme_tilt','option_poc',
                                   'active_ce_wall','active_pe_wall','ce_wall',
                                   'pe_wall','bullish_score','bearish_score',
-                                  'expansion_score','usable_oi_count'):
+                                  'upside_expansion_band','downside_expansion_band','usable_oi_count'):
                         if _sb_has_value(snapshot.get(field)):
                             outlook_odme[field] = snapshot[field]
             outlook = formulate_market_outlook(
@@ -4440,8 +4422,7 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                         'premium_alert','itm_caution','path_risk','ce_action','pe_action','future_ltp',
                         'future_symbol','future_expiry','future_feed_time','future_trade_time',
                         'future_mapping_reason','option_expiry_used_for_mapping','anchor_snapshot_ts',
-                        'expansion_direction','expansion_risk','expansion_severity','directional_expansion',
-                        'directional_bias','expansion_state')
+                        'directional_bias')
                 summary={k:live[k] for k in fields if k in live}
                 option_enabled=bool((packet.get('mapping') or {}).get('odme_scan_enabled'))
                 active=[t for t in packet.get('open_trades') or [] if str(t.get('status','ACTIVE')).upper() not in {'CLOSED','EXIT','TARGET','INVALIDATED','EXPIRED','CANCELLED'}]
@@ -4540,13 +4521,7 @@ def _sj_exact_odme_packet(packet):
 
 
 def _sj_current_assessment(packet):
-    exact=_sj_exact_odme_packet(packet)
-    raw=_sb_odme_data(exact);a=_sb_odme_assessment(exact)
-    scores=raw.get('scores') if isinstance(raw.get('scores'),dict) else {}
-    v=scores.get('Expansion',raw.get('expansion_score'))
-    if _sb_num(v) is None:
-        a['expansion_risk']='UNKNOWN';a['expansion_direction']='UNKNOWN'
-    return a
+    return _sb_odme_assessment(_sj_exact_odme_packet(packet))
 
 
 def _sj_render_odme_section(packet,view,verified,enabled):
@@ -4560,7 +4535,7 @@ def _sj_render_odme_section(packet,view,verified,enabled):
     exact=_sj_exact_odme_packet(packet)
     odme=_sb_odme_data(exact);a=_sj_current_assessment(packet)
     st.write(f"**{a.get('direction','UNKNOWN')} · {a.get('strength','NONE')} support · {a.get('control_quality','UNKNOWN')} control**")
-    st.write(f"Expansion: **{a.get('expansion_direction','UNKNOWN')} · {a.get('expansion_risk','UNKNOWN')}**")
+    st.write(f"Expansion: **{expansion_text(a)}**")
     bits=[]
     for label,keys in [('POC',('option_poc','poc')),('CE wall',('active_ce_wall','ce_wall')),('PE wall',('active_pe_wall','pe_wall'))]:
         v=_sb_first(odme,*keys)
@@ -4568,11 +4543,12 @@ def _sj_render_odme_section(packet,view,verified,enabled):
     lo=_sb_first(odme,'value_area_low');hi=_sb_first(odme,'value_area_high')
     if _sb_num(lo) is not None and _sb_num(hi) is not None:bits.append(f'Value area {_sb_fmt_level(lo)}–{_sb_fmt_level(hi)}')
     if bits:st.caption('  |  '.join(bits))
-    d=view['primary'].get('direction');op=_sj.direction(a.get('direction'));exp=_sj.direction(a.get('expansion_direction'))
+    d=view['primary'].get('direction');op=_sj.direction(a.get('direction'))
     if d and op:st.write('Positioning supports the primary FP route.' if op==d else 'Positioning opposes the primary FP route and supports the alternate direction.')
     elif d:st.write('Positioning gives no verified directional support to either route.')
-    if exp and a.get('expansion_risk') in {'HIGH','ELEVATED'}:
-        st.caption(('Upside' if exp=='LONG' else 'Downside')+' expansion: '+('supports' if exp==d else 'challenges')+' the primary route; adverse to sold '+('CE.' if exp=='LONG' else 'PE.'))
+    for side, route, opt in [('Upside','LONG','CE'),('Downside','SHORT','PE')]:
+        if _edge_adverse_expansion(a,opt):
+            st.caption(side+' expansion: '+('supports' if route==d else 'challenges')+' the primary route; adverse to sold '+opt+'.')
     commentary=str(_sb_first(odme,'commentary') or '')
     for name in ('ODME Verdict','What Changed','Positioning','Walls','Risk Note'):
         line=_sb_comment_section(commentary,name)
@@ -4718,7 +4694,7 @@ def _sj_management(packet,ctx,view,ledger,legacy,healthy,odme_verified):
                 if strike is None or avg is None or (strike<avg if opt=='CE' else strike>avg):
                     notes.append(f'{h["leg_id"]}: strike ITM versus recorded underlying average — review close/outward replacement only if all new gates qualify.');action='REVIEW HEDGE RISK';scalp=None
                 if not odme_verified or not same:notes.append(f'{h["leg_id"]}: current matching ODME not verified; no new or replacement sold leg.');scalp=None
-                elif _sj_current_assessment(packet).get('expansion_risk')=='UNKNOWN':
+                elif not expansion_known(_sj_current_assessment(packet)) and not _edge_adverse_expansion(_sj_current_assessment(packet),opt):
                     notes.append(f'{h["leg_id"]}: current expansion severity is unverified; review existing hedge risk, no new/roll.');action='REVIEW HEDGE RISK';scalp=None
                 elif _edge_adverse_expansion(_sj_current_assessment(packet),opt):
                     notes.append(f'{h["leg_id"]}: adverse HIGH/ELEVATED expansion — close/reduce review; no replacement while gate fails.');action='REVIEW / CLOSE ADVERSE HEDGE';scalp=None
@@ -5082,12 +5058,11 @@ def get_section(sections: Dict[str, str], *names: str, default: str = "") -> str
 
 def render_score_bars_from_values(scores: Dict[str, Any]) -> None:
     st.markdown("### 5. Scores")
-    cols = st.columns(4)
+    cols = st.columns(3)
     items = [
         ("Bullish", "Bullish", "tint-green"),
         ("Bearish", "Bearish", "tint-red"),
         ("Range", "Range", "tint-blue"),
-        ("Expansion", "Expansion / Trap", "tint-amber"),
     ]
     for col, (key, label, tint) in zip(cols, items):
         val = int(_safe_float(scores.get(key, 0)))
@@ -5121,6 +5096,7 @@ def result_to_display(result: Dict[str, Any]) -> Dict[str, Any]:
         "poc_move": result.get("poc_move", ""),
         "range_move": result.get("range_move", ""),
         "scores": result.get("scores", {}),
+        "assessment": result.get("assessment", {}),
         "safer_sell_ce": result.get("safer_sell_ce"),
         "safer_sell_pe": result.get("safer_sell_pe"),
         "commentary": result.get("commentary", ""),
@@ -5173,6 +5149,7 @@ def saved_row_to_display(row: Dict[str, Any], previous_row: Optional[Dict[str, A
         "poc_move": rebuilt.get("poc_move", ""),
         "range_move": row.get("range_shift", ""),
         "scores": rebuilt.get("scores", {}),
+        "assessment": rebuilt.get("assessment", {}),
         "safer_sell_ce": rebuilt.get("safer_sell_ce"),
         "safer_sell_pe": rebuilt.get("safer_sell_pe"),
         "commentary": row.get("commentary", ""),
@@ -5589,6 +5566,7 @@ def render_previous_and_scores(comparison: pd.DataFrame, display: Dict[str, Any]
             st.dataframe(comparison, use_container_width=True, hide_index=True, height=210)
     with right:
         render_score_bars_from_values(display.get("scores", {}))
+        st.caption(expansion_text(display.get("assessment")))
 
 
 def render_chain_heatmap(live_result: Optional[Dict[str, Any]]) -> None:
@@ -5702,7 +5680,7 @@ def render_history(history: pd.DataFrame) -> None:
     if history is None or history.empty:
         return
     with st.expander("8. Snapshot history for selected expiry", expanded=False):
-        cols = ["ts", "odme_tilt", "spot", "option_poc", "ce_wall", "pe_wall", "poc_shift", "ce_wall_shift", "pe_wall_shift", "bullish_score", "bearish_score", "range_score", "expansion_score"]
+        cols = ["ts", "odme_tilt", "spot", "option_poc", "ce_wall", "pe_wall", "poc_shift", "ce_wall_shift", "pe_wall_shift", "bullish_score", "bearish_score", "range_score", "upside_expansion_band", "downside_expansion_band"]
         show = history[[c for c in cols if c in history.columns]].sort_values("ts", ascending=False)
         st.dataframe(show, use_container_width=True, hide_index=True)
         chart_cols = [c for c in ["spot", "option_poc", "ce_wall", "pe_wall"] if c in history.columns]
@@ -5757,16 +5735,6 @@ def _first_line(text: Any, max_len: int = 220) -> str:
     return line
 
 
-def _expansion_label(score: float) -> str:
-    if score >= 75:
-        return "HIGH"
-    if score >= 55:
-        return "ELEVATED"
-    if score >= 35:
-        return "WATCH"
-    return "LOW"
-
-
 def _move_arrow(value: Any) -> str:
     text = str(value or "").strip().lower()
     if "higher" in text or "up" in text:
@@ -5784,7 +5752,7 @@ def _batch_instrument_summary(instrument: str, expiry: str, outcome: Dict[str, A
     cards = result.get("cards", {}) or {}
     path = result.get("path_risk", {}) or {}
 
-    expansion = _sb_num(scores.get("Expansion"))
+    expansion = expansion_text(result.get("assessment"))
     ce_wall = result.get("ce_wall")
     pe_wall = result.get("pe_wall")
     safer_ce = result.get("safer_sell_ce")
@@ -5817,7 +5785,7 @@ def _batch_instrument_summary(instrument: str, expiry: str, outcome: Dict[str, A
         (
             f"Market: {_fmt_num(outcome.get('future_ltp') or result.get('spot'), 2)}"
             f" | POC {_fmt_num(poc, 0)} {poc_arrow}"
-            f" | Expansion score band {_expansion_label(expansion) if expansion is not None else 'unavailable'}"
+            f" | Expansion: {expansion}"
         ),
         f"CE: Wall {_fmt_num(ce_wall, 0)} {ce_arrow} | Safer {_fmt_num(safer_ce, 0)}",
         f"PE: Wall {_fmt_num(pe_wall, 0)} {pe_arrow} | Safer {_fmt_num(safer_pe, 0)}",

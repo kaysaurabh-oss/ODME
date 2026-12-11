@@ -604,20 +604,12 @@ def _odme_evolution(odme: Optional[Dict[str,Any]], snapshots: List[Dict[str,Any]
                 x=_num(prev.get(col));y=_num(latest.get(col))
                 if x is not None and y is not None and x>0 and y>0 and x!=y:
                     changes.append(f'{name} moved {"higher" if y>x else "lower"}')
-            exp0=_num(prev.get('expansion_score'));exp1=_num(latest.get('expansion_score'))
-            bull0=_num(prev.get('bullish_score'));bull1=_num(latest.get('bullish_score'))
-            bear0=_num(prev.get('bearish_score'));bear1=_num(latest.get('bearish_score'))
-            if exp0 is not None and exp1 is not None and exp1>exp0:
-                if bear1 is not None and bull1 is not None and bear1>bull1 and (bear0 is None or bear1>bear0):
-                    changes.insert(0,'bearish expansion pressure increased')
-                    fresh_adverse=side>0
-                elif bull1 is not None and bear1 is not None and bull1>bear1 and (bull0 is None or bull1>bull0):
-                    changes.insert(0,'bullish expansion pressure increased')
-                    fresh_adverse=side<0
-                else:
-                    changes.insert(0,'expansion score increased without clear directional dominance')
-            elif exp0 is not None and exp1 is not None and exp1<exp0:
-                changes.insert(0,'expansion pressure eased')
+            bands={'LOW':0,'WATCH':1,'ELEVATED':2,'HIGH':3}
+            for name, field, adverse in [('upside','upside_expansion_band',side<0),('downside','downside_expansion_band',side>0)]:
+                before=str(prev.get(field) or '').upper(); after=str(latest.get(field) or '').upper()
+                if before in bands and after in bands and before!=after:
+                    changes.insert(0,f'{name} expansion {before} → {after}')
+                    if adverse and bands[after]>bands[before]:fresh_adverse=True
             tilt0=str(prev.get('odme_tilt') or '').strip()
             tilt1=str(latest.get('odme_tilt') or '').strip()
             if tilt0 and tilt1 and tilt0!=tilt1 and not changes:

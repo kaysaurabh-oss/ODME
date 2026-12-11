@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Tuple
 import numpy as np
 import pandas as pd
 
+from odme_expansion import expansion_view, adverse_expansion, expansion_known, expansion_text
 from odme_config import DEFAULT_RELEVANT_RANGE_PCT, RELEVANT_RANGE_PCT, is_valid_configured_strike
 
 
@@ -455,7 +456,7 @@ def _significant_itm_caution(matrix: pd.DataFrame, spot: float) -> str:
 
 
 def _decide_tilt(scores: Dict[str, int]) -> str:
-    ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    ordered = sorted(((k, scores[k]) for k in ("Bullish", "Bearish", "Range") if k in scores), key=lambda kv: kv[1], reverse=True)
     if not ordered or ordered[0][1] < 25:
         return "MIXED / NO CLEAN EDGE"
     if len(ordered) > 1 and ordered[0][1] - ordered[1][1] < 8:
@@ -464,7 +465,6 @@ def _decide_tilt(scores: Dict[str, int]) -> str:
         "Bullish": "BULLISH POSITIONING",
         "Bearish": "BEARISH POSITIONING",
         "Range": "RANGE-BOUND THETA",
-        "Expansion": "EXPANSION / TRAP RISK",
     }.get(ordered[0][0], "MIXED / NO CLEAN EDGE")
 
 
@@ -851,7 +851,6 @@ def reconstruct_saved_result(current_summary: Dict[str, Any], previous_summary: 
         "Bullish": int(_safe_float(_summary_value(cur, "bullish_score", default=0))),
         "Bearish": int(_safe_float(_summary_value(cur, "bearish_score", default=0))),
         "Range": int(_safe_float(_summary_value(cur, "range_score", default=0))),
-        "Expansion": int(_safe_float(_summary_value(cur, "expansion_score", default=0))),
     }
 
     return {
@@ -865,6 +864,7 @@ def reconstruct_saved_result(current_summary: Dict[str, Any], previous_summary: 
         "safer_sell_ce": safer_ce,
         "safer_sell_pe": safer_pe,
         "scores": scores,
+        "assessment": {"source": "ODME_ENGINE_SAVED", **expansion_view(cur.get("assessment") or cur)},
         "poc_move": poc_move,
         "ce_wall_move": ce_move,
         "pe_wall_move": pe_move,
@@ -884,7 +884,7 @@ def reconstruct_saved_result(current_summary: Dict[str, Any], previous_summary: 
 
 
 def _expansion_band(score: int) -> str:
-    """Existing ODME severity bands, shared by aggregate and side evidence."""
+    """Existing ODME severity bands, applied independently per side."""
     return "HIGH" if score >= 75 else "ELEVATED" if score >= 55 else "WATCH" if score >= 35 else "LOW"
 
 
@@ -896,21 +896,19 @@ def _source_expansion_assessment(
 ) -> Dict[str, Any]:
     """Independent source-owned expansion direction, not a POC location label.
 
-    Keep aggregate scores/cards intact. Reuse existing spot-adjusted event tags
+    Keep positioning scores/cards intact. Reuse existing spot-adjusted event tags
     and expansion points, attributing only explicit premium stress / writer
     failure to the threatened CE (upside) or PE (downside) side. Never infer
     expansion from bullish/bearish score imbalance, tilt, magnet pull or
     migration alone. The existing severity bands apply independently by side;
-    aggregate risk must not upgrade a weaker directional signal.
+    no aggregate expansion score is calculated.
 
     Only like-for-like ATM/OTM contracts with usable current and previous OI
     and premiums count. A newly included key strike is not a zero-OI baseline.
-    Missing comparison at either active wall, conflicting material side risk,
-    or a stressed opposing wall leaves direction unresolved. POC proximity
+    Missing comparison at either active wall leaves both bands unknown.
+    Simultaneous stress is retained on both sides. POC proximity
     does not suppress an otherwise corroborated directional expansion read.
     """
-    score = scores["Expansion"]
-    band = _expansion_band(score)
     state = str(poc_card.get("state", ""))
     tags = {
         "CE": {"ce_stress", "ce_abnormal", "ce_failure", "stress", "failure"},
@@ -961,43 +959,26 @@ def _source_expansion_assessment(
     ce_prior_stress = str(ce_prior.get("action_tag", "")) in tags["CE"]
     pe_prior_stress = str(pe_prior.get("action_tag", "")) in tags["PE"]
     up, down = side_scores["CE"], side_scores["PE"]
-    direction, risk = "UNKNOWN", band
+    # Both walls/anchor remain required, as before. No fabricated LOW on absent data.
     if not anchor_available or state == "Observation mode" or not state:
-        risk, reason = "UNKNOWN", "NO_COMPARABLE_ANCHOR"
+        up_band = down_band = "UNKNOWN"
+        reason = "NO_COMPARABLE_ANCHOR"
     elif not ce_active or not pe_active:
+        up_band = down_band = "UNKNOWN"
         reason = "ACTIVE_WALL_COMPARISON_MISSING"
-    elif up >= 55 and down >= 55:
-        reason = "MATERIAL_STRESS_BOTH_SIDES"
-    elif up >= 55 and not pe_wall_stress:
-        direction, risk, reason = "UPSIDE", _expansion_band(up), "CE_STRESS_WITHOUT_MATERIAL_PE_CONFLICT"
-    elif down >= 55 and not ce_wall_stress:
-        direction, risk, reason = "DOWNSIDE", _expansion_band(down), "PE_STRESS_WITHOUT_MATERIAL_CE_CONFLICT"
-    elif up >= 55 or down >= 55:
-        reason = "OPPOSING_ACTIVE_WALL_STRESS"
-    elif band in {"HIGH", "ELEVATED"}:
-        reason = "AGGREGATE_RISK_WITHOUT_MATERIAL_DIRECTION"
-    elif up >= 35 and down < 35 and not pe_wall_stress:
-        direction, risk, reason = "UPSIDE", "WATCH", "CE_STRESS_WATCH"
-    elif down >= 35 and up < 35 and not ce_wall_stress:
-        direction, risk, reason = "DOWNSIDE", "WATCH", "PE_STRESS_WATCH"
-    elif band == "LOW" and not ce_wall_stress and not pe_wall_stress and up < 35 and down < 35:
-        direction, reason = "NONE", "NO_MATERIAL_EXPANSION_EVIDENCE"
     else:
-        reason = "DIRECTION_UNRESOLVED"
+        up_band, down_band = _expansion_band(up), _expansion_band(down)
+        reason = "INDEPENDENT_MATCHED_SIDE_STRESS"
+    view = expansion_view({"upside_expansion_band": up_band, "downside_expansion_band": down_band})
     return {
         "source": "ODME_ENGINE",
-        "expansion_direction": direction,
-        "expansion_risk": risk,
-        "expansion_score": score,
-        "expansion_score_band": band,
+        **view,
         "expansion_direction_source": "MATCHED_SIDE_STRESS_FAILURE",
         "poc_state": state,
         "anchor_available": anchor_available,
         "expansion_assessment_reason": reason,
-        "upside_expansion_score": up,
-        "downside_expansion_score": down,
-        "upside_expansion_band": _expansion_band(up),
-        "downside_expansion_band": _expansion_band(down),
+        "upside_expansion_score": up if up_band != "UNKNOWN" else None,
+        "downside_expansion_score": down if down_band != "UNKNOWN" else None,
         "ce_stress_observations": side_counts["CE"],
         "pe_stress_observations": side_counts["PE"],
         "ce_active_wall_comparable": bool(ce_active),
@@ -1066,7 +1047,6 @@ def analyze_odme(chain_df: pd.DataFrame, instrument: str, manual_spot: float | N
     bullish = _sum_col(action_matrix, "bullish_pts")
     bearish = _sum_col(action_matrix, "bearish_pts")
     range_score = _sum_col(action_matrix, "range_pts")
-    expansion = _sum_col(action_matrix, "expansion_pts")
 
     # Structure/migration overlay. These are intentionally secondary to premium/OI behaviour.
     bullish += 12 if pe_move == "higher" else 0
@@ -1084,17 +1064,11 @@ def analyze_odme(chain_df: pd.DataFrame, instrument: str, manual_spot: float | N
     range_score += 10 if not stretched and poc_move in ["stable", "first snapshot"] else 0
     range_score += 8 if pe_wall < spot < ce_wall else 0
 
-    expansion += 18 if range_move == "widening" else 0
-    expansion += 18 if ce_stress > 0 and pe_stress > 0 else 0
-    expansion += 12 if stretched and poc_move not in ["stable", "first snapshot"] else 0
-    expansion += 15 if pe_stress > pe_support and _direction(spot_delta) == "up" else 0  # key correction: PE premium firm during rise = trap risk
-    expansion += 15 if ce_stress > ce_defence and _direction(spot_delta) == "down" else 0
 
     scores = {
         "Bullish": int(max(0, min(100, bullish))),
         "Bearish": int(max(0, min(100, bearish))),
         "Range": int(max(0, min(100, range_score))),
-        "Expansion": int(max(0, min(100, expansion))),
     }
     tilt = _decide_tilt(scores)
 
@@ -1113,6 +1087,17 @@ def analyze_odme(chain_df: pd.DataFrame, instrument: str, manual_spot: float | N
         spot=spot, previous_spot=prev_spot, ce_wall=ce_wall, pe_wall=pe_wall,
         previous_ce_wall=prev_ce_wall, previous_pe_wall=prev_pe_wall,
     )
+    # A material side-specific expansion veto must not be hidden by a benign
+    # positioning tilt or legacy POC/action wording. Preserve wall/strike facts.
+    blocked = [opt for opt in ("CE", "PE") if adverse_expansion(assessment, opt)]
+    if "CE" in blocked:
+        ce_action = "Avoid fresh CE selling: material upside expansion. Review existing sold CE exposure."
+    if "PE" in blocked:
+        pe_action = "Avoid fresh PE selling: material downside expansion. Review existing sold PE exposure."
+    if blocked:
+        final_action = "Adverse expansion: avoid fresh " + "/".join(blocked) + " selling; review existing affected exposure. Other entries require independent qualification."
+    elif not expansion_known(assessment):
+        final_action = "Directional expansion is unverified; no fresh options authorisation."
     ce_wall_card = _wall_card("CE", ce_wall, prev_ce_wall, ce_move, matrix)
     pe_wall_card = _wall_card("PE", pe_wall, prev_pe_wall, pe_move, matrix)
     safer_ce_card = _safer_card("CE", safer_ce, prev_safer_ce, ce_move, matrix)
@@ -1120,6 +1105,8 @@ def analyze_odme(chain_df: pd.DataFrame, instrument: str, manual_spot: float | N
     premium_alert = _premium_alert(action_matrix, spot_delta)
     path_risk = _build_path_risk(strikes, spot, ce_wall, pe_wall)
     hero_action = _compact_hero(final_action, ce_wall_card, pe_wall_card, safer_ce_card, safer_pe_card, poc_card, poc_move == "first snapshot" or not prev_spot, itm_caution)
+    if blocked or not expansion_known(assessment):
+        hero_action = final_action + "\n" + expansion_text(assessment)
 
     commentary = build_commentary(
         tilt=tilt,
@@ -1283,13 +1270,13 @@ def build_commentary(
         risk_line = "Bias favours CE selling or holding bearish theta, but only while CE premium remains soft and CE wall does not shift higher."
 
     return (
-        f"ODME Verdict: {tilt}. Scores — Bullish {scores.get('Bullish', 0)}, Bearish {scores.get('Bearish', 0)}, Range {scores.get('Range', 0)}, Expansion {scores.get('Expansion', 0)}.\n\n"
+        f"ODME Verdict: {tilt}. Scores — Bullish {scores.get('Bullish', 0)}, Bearish {scores.get('Bearish', 0)}, Range {scores.get('Range', 0)}.\n\n"
         f"What changed: {change_line}\n\n"
         f"Positioning: spot/future proxy is {_fmt_level(spot)}. Option POC {_fmt_level(poc)}; value area {_fmt_level(val)}–{_fmt_level(vah)}. {poc_line}\n\n"
         f"Walls: active CE wall {_fmt_level(ce_wall)} ({ce_move}); active PE wall {_fmt_level(pe_wall)} ({pe_move}); range is {range_move}.\n\n"
         f"CE Action: {ce_line}\n\n"
         f"PE Action: {pe_line}\n\n"
-        f"{correction_line}\n\n" if correction_line else ""
+        + (f"{correction_line}\n\n" if correction_line else "")
     ) + (
         f"Final Action: {final_action}\n\n"
         f"Risk Note: {risk_line}"

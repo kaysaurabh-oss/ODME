@@ -48,7 +48,8 @@ ODME_COLUMNS = [
     "ce_wall", "pe_wall", "ce_wall_shift", "pe_wall_shift", "poc_shift", "range_shift",
     "bullish_score", "bearish_score", "range_score", "expansion_score", "odme_tilt",
     "safer_sell_ce", "active_ce_wall", "safer_sell_pe", "active_pe_wall",
-    "hvn", "lvn", "key_strikes_json", "commentary", "source", "usable_oi_count", "notes"
+    "hvn", "lvn", "key_strikes_json", "commentary", "source", "usable_oi_count", "notes",
+    "upside_expansion_band", "downside_expansion_band", "upside_expansion_score", "downside_expansion_score"
 ]
 
 
@@ -931,9 +932,12 @@ class GoogleSheetStore(BaseStore):
         ws = self._worksheet(ODME_TAB, ODME_COLUMNS)
         header = ws.row_values(1)
         if header != ODME_COLUMNS:
-            # If old heavy tabs exist, they are left untouched. Only this compact tab is managed.
-            ws.clear()
-            ws.update("A1", [ODME_COLUMNS])
+            # Append-only migration; NEVER clear ODME history on a header change.
+            if header and header != ODME_COLUMNS[:len(header)]:
+                raise RuntimeError("ODME snapshot header differs; reconcile before writing, no data changed.")
+            if ws.col_count < len(ODME_COLUMNS):
+                ws.add_cols(len(ODME_COLUMNS) - ws.col_count)
+            ws.update(range_name="A1", values=[ODME_COLUMNS], value_input_option="RAW")
 
         sws = self._worksheet(INSTRUMENT_TAB, INSTRUMENT_COLUMNS)
         sheader = sws.row_values(1)
@@ -1401,6 +1405,7 @@ def get_store() -> BaseStore:
 
 def make_summary_row(result: Dict[str, Any], meta: Dict[str, Any]) -> Dict[str, Any]:
     scores = result.get("scores", {}) or {}
+    assessment = result.get("assessment") or {}
     row = {
         "snapshot_id": meta.get("snapshot_id", make_snapshot_id(str(meta.get("key", "ODME")))),
         "key": meta.get("key", ""),
@@ -1421,7 +1426,8 @@ def make_summary_row(result: Dict[str, Any], meta: Dict[str, Any]) -> Dict[str, 
         "bullish_score": scores.get("Bullish", 0),
         "bearish_score": scores.get("Bearish", 0),
         "range_score": scores.get("Range", 0),
-        "expansion_score": scores.get("Expansion", 0),
+        "expansion_score": "",  # legacy column retained; no new aggregate scores
+        **{k: assessment.get(k, "") if assessment.get(k) is not None else "" for k in ("upside_expansion_band", "downside_expansion_band", "upside_expansion_score", "downside_expansion_score")},
         "odme_tilt": result.get("tilt", ""),
         "safer_sell_ce": result.get("safer_sell_ce", ""),
         "active_ce_wall": result.get("ce_wall", ""),
@@ -1454,8 +1460,8 @@ def parse_previous_summary(row: Dict[str, Any]) -> Dict[str, Any]:
         "Bullish": _to_float(out.get("bullish_score")),
         "Bearish": _to_float(out.get("bearish_score")),
         "Range": _to_float(out.get("range_score")),
-        "Expansion": _to_float(out.get("expansion_score")),
     }
+    out["assessment"] = {k: out.get(k, "") for k in ("upside_expansion_band", "downside_expansion_band", "upside_expansion_score", "downside_expansion_score")}
     out["key_strikes"] = _json_loads(out.get("key_strikes_json"), {})
     out["tilt"] = out.get("odme_tilt", "")
     return out
