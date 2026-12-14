@@ -8,10 +8,10 @@ from datetime import date, datetime, timezone
 from urllib.parse import urlencode
 
 # Same 16-column transport schema; new prompt/policy identity.
-VERSION = 'SB_GPT_COMMENTARY_20261208_V6'
-# Separate UI cache revision; keep the locked Sheet transport version unchanged.
-PROMPT_REVISION = VERSION + '_DIRECTIONAL_AUDIT_R1'
-POLICY = 'SB_SUPERBRAIN_20261208_V6'
+VERSION = 'SB_GPT_COMMENTARY_20261214_V8_R1'
+# Separate UI cache revision; keep the 16-column Sheet transport schema unchanged.
+PROMPT_REVISION = VERSION + '_SB2_CENTRAL_HOLD_AUDIT_R1'
+from superbrain_sb2 import POLICY, HOLD_REVISION, BUILD as SB8_BUILD
 LEGACY_JOURNEY = 'SB_JOURNEY_20261206_V3'
 CORE = 'SB_EDGE_ODME_20261022_V2'
 TAB = 'SB_GPT_SCAN'
@@ -135,7 +135,7 @@ def build_row(packet, *, rulebook_version, edge, edge_live, odme_summary, assess
 
     An incomplete ODME scan is marked blocked, without asserting old saved positioning.
     """
-    if packet.get('_scan_failed') or not packet.get('_gpt_scan_id') or not packet.get('_gpt_completed_at'):
+    if packet.get('_scan_failed') or not packet.get('_gpt_scan_id') or not packet.get('_gpt_completed_at') or packet.get('superbrain_build')!=SB8_BUILD:
         raise ValueError('No successful scan receipt.')
     if rulebook_version!=POLICY or context.get('effective_rulebook_version')!=POLICY or context.get('core_compatibility_version')!=CORE:
         raise ValueError('Wrong effective or compatibility policy version.')
@@ -166,7 +166,7 @@ def build_row(packet, *, rulebook_version, edge, edge_live, odme_summary, assess
                  trend_source=mt['source'],trend_verified=mt['verified'],trend_live=mt['live'],
                  major_trend_revision=MAJOR_TREND_REVISION,major_trend_evidence=mt)
     # READY means evidence transport is ready, never that a trade is authorised.
-    status='READY' if edge_live and mt['live'] and (odme_live or not option_enabled) else 'REVIEW_ONLY'
+    status='READY' if edge_live and mt['live'] and (odme_live or not option_enabled) and context.get('exposure_verified') is True and (context.get('execution_ledger') or {}).get('ok') is True else 'REVIEW_ONLY'
     # No stale summary masquerading as current ODME; carry actual partial results
     # explicitly labelled as unverified when the original scan returned them.
     odme={'verified':odme_live,'scan_meta':meta if option_enabled else {},
@@ -178,8 +178,8 @@ def build_row(packet, *, rulebook_version, edge, edge_live, odme_summary, assess
           'error':('ODME unavailable or incomplete; no live options authorisation.' if option_enabled and not odme_live else '')}
     tv=packet.get('tv_rows')
     tv=tv.to_dict('records') if hasattr(tv,'to_dict') else (tv or [])
-    # The exact authoritative raw EDGE book is in edge_context_json. All other
-    # current typed rows remain available in TV_TEST_CURRENT, linked by TF/bar.
+    # Exact validated SB2 STATE is in edge_context_json. Optional Liquidity remains
+    # in TV_TEST_CURRENT, linked by source/TF/bar; never use legacy EDGE there.
     # Avoid duplicating huge raw payloads in this single-cell index.
     tv_index=[{k:r.get(k) for k in ('instrument','source','tf','bar_time','updated_at','close','exec_of','exec_of_score','edge_required_exec_tf','edge_tracking_state')} for r in tv if isinstance(r,dict)]
     ctx=dict(context,option_enabled=option_enabled,level_map=level_map,
@@ -205,8 +205,15 @@ def prompt_for(row):
         'The version at scan is not a substitute for the current Sheet. If policy or receipt compatibility cannot be verified, '
         'withhold affected live authorisation and continue supported review under the verified current rules. '
         'Read the exact receipt in SB_GPT_SCAN and independently validate identity, instrument, expiry, timestamps, session, '
-        'latest complete confirmed required-execution-TF EDGE packet, same-bar Pine Major Trend/origins, and matching current ODME/Angel data where applicable. '
-        'Read comparable EDGE tape and matching-expiry ODME snapshots as required by the current rules; keep historical evidence separate. '
+        'latest complete confirmed required-execution-TF SB2_CURRENT STATE, its raw_json and stable state_packet_key, same-bar Pine Major Trend/origins, and matching current ODME/Angel data where applicable. '
+        'SB2_CURRENT and SB2_FP_EVENTS are the only current EDGE authorities; never use legacy TV_TEST_CURRENT EDGE, old app setup or stale memory. '
+        'Consume centrally published zone grades from SB8_HOLD_CURRENT (SB8_HOLD_R1) and the exact receipt central_hold context; no independent hold calculation. '
+        'Verify the current zone key, role, native TF, bounds, FP Bias, phase, origin state, OF direction, version and packet/bar identity. '
+        'Accept a grade one immediately preceding completed same-execution-TF candle behind the current EDGE state only under DATA_AUTHORITY scan-only tolerance: same session, unchanged qualifying zone and evidence, no intervening RUN, breach, zone event, incompatible TF, or unverified history gap. '
+        'Label lag when material; otherwise unavailable grade is UNRESOLVED, not a reconstructed grade. No stale receipt or multiple-candle extrapolation. A verified current publication may supersede the receipt grade only after matching latest EDGE state and revalidating receipt freshness, current actual exposure and ODME. '
+        'Use SB8_HOLD_HISTORY and validated SB2_INBOX/SB2_DELIVERY packets for comparable historical observations only; do not use raw unaccepted packets as current market truth. Read matching-expiry ODME snapshots as required. '
+        'Follow current rules for immediate execution FP versus canonical native-TF barriers, OF-led actual price progress and conditional subsequent destinations. '
+        'Renko remains a manually checked execution condition under current locked ST rules: state what alignment and stop method the user must verify; never require an app/GPT input or assume a Renko signal. Keep the HIGH verified liquidity sweep/reclaim exception. Read relevant verified Liquidity evidence when needed. '
         'Read actual open campaigns from superbrain_memory and SB_EXECUTION_LEDGER and evaluate existing exposure before new risk. '
         'Apply the current Sheet universal and HARD_GATE rules first, then only applicable independent branches. '
         'The app is an evidence transport, not analytical or trading authority. READY is not a trade approval; '
@@ -229,7 +236,7 @@ def prompt_for(row):
         'Read back the saved row including all three verbatim text fields before reporting success. '
         'After Event Risk append the required audit saved or failure footer. This is explicit authorisation for commentary audit only, '
         'not permission to record trades or execute actions; no additional confirmation is required. Follow the current Sheet audit protocol. '
-        'No invented data, no manual Major Trend, no automatic scans, orders, trade/action recordings, stop changes or monitoring. '
+        'No invented data, no manual Major Trend or Renko input, no automatic orders, trade/action recordings, stop changes or monitoring. Record actual trade changes only on explicit user instruction. '
         'If evidence is missing or stale, state material limitations and withhold only affected authorisation as the rules require.'
     )
 

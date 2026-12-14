@@ -24,9 +24,10 @@ from superbrain_edge_policy import (
     campaign_decision as _edge_campaign_decision, option_direction as _edge_option_direction,
     cash_entry_signal as _edge_cash_entry_signal, RULEBOOK_VERSION as _edge_policy_version,
 )
-from superbrain_bridge import (
+from superbrain_sb2 import (
     build_instrument_map,
     prepare_superbrain_scan,
+    BUILD as _sb8_build,
 )
 from superbrain_edge_memory import read_edge_tape, intelligent_bias
 from superbrain_zone_forecast import read_level2_history
@@ -47,7 +48,7 @@ RULEBOOK_VERSION = _gpt_policy_version
 
 
 def _sb_rulebook_gate(store: Any) -> Dict[str, Any]:
-    """Verify the current single-tab locked rulebook; never run old policy as V5."""
+    """Verify the current single-tab locked rulebook; never use a legacy policy as current V8."""
     if _edge_policy_version != CORE_RULEBOOK_VERSION or LEGACY_JOURNEY_VERSION != _gpt_legacy_journey:
         return {'ok':False,'reason':'Existing app evidence transport compatibility differs.'}
     try:
@@ -67,7 +68,7 @@ def _sb_rulebook_gate(store: Any) -> Dict[str, Any]:
         versions={cell(r,'RULEBOOK_VERSION') for r in rules}
         mandatory={'VERSION_GATE','DATA_AUTHORITY','CAMPAIGN_RECORD','CAMPAIGN_RISK','GPT_PROTOCOL',
                    'MARKET_STORY','PRICE_JOURNEY','PRICE_MAP','ACTION_PRESENTATION','GPT_EVENT_RISK'}
-        # This release expects the verified 97-row V5 layout. Future versions require revalidation.
+        # Preserve the verified 97-rule locked layout. Future versions require revalidation.
         ok=(len(rules)==97 and len(set(ids))==97 and mandatory.issubset(ids)
             and versions=={RULEBOOK_VERSION} and all(cell(r,'Status')=='LOCKED' for r in rules)
             and all(all(cell(r,k) for k in required) for r in rules))
@@ -1509,7 +1510,7 @@ def _sb_authoritative_edge_context(packet: Dict[str, Any]) -> Dict[str, Any]:
 
     hurdles = [x for x in ((book or {}).get("hurdles") or []) if isinstance(x, dict)]
     eligibility = str((book or {}).get("eligibility") or "")
-    one_sided_capable = paired is True or "ONE_SIDED" in eligibility.upper()
+    one_sided_capable = paired is True or "ONE_SIDED" in eligibility.upper() or (raw.get("schema_version")=="SB2" and eligibility=="MODERATE_PLUS_NON_RUN_BATTLEFIELD_CONTEXT")
     one_sided_side = ""
     if paired is False and defender.get("side") in {"DEMAND", "SUPPLY"}:
         one_sided_side = str(defender.get("side"))
@@ -3533,6 +3534,15 @@ def _edge_live_ok(packet: Dict[str, Any]) -> bool:
     mins=_sb_num(row.get("tf")) or 15.0
     # Exchange calendar is a safety restriction, never authorization to act.
     # Closed NSE/MCX sessions can be ANALYSED historically, not traded live.
+    if packet.get('superbrain_build')==_sb8_build:
+        if not packet.get('sb2_state') or row.get('schema_version')!='SB2':return False
+        try:
+            completed=datetime.fromisoformat(str(packet.get('_gpt_completed_at')).replace('Z','+00:00'))
+        except (TypeError,ValueError):return False
+        if session_status(str(packet.get('instrument') or ''),completed).get('is_open') is not True:return False
+        age=(completed-dt.astimezone(timezone.utc)).total_seconds()
+        return 0 <= age <= mins*60+90
+    # Other private legacy functions retain their existing behaviour; not used by public V8 scan.
     if session_status(str(packet.get('instrument') or row.get('instrument') or ''))['state']=='CLOSED':
         return False
     age=(datetime.now(timezone.utc)-dt.astimezone(timezone.utc)).total_seconds()/60.0
@@ -4400,7 +4410,7 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
         if packet.get('_scan_failed') or not packet.get('_gpt_scan_id'):
             st.caption('Ask GPT: scan again to prepare a verified handoff.')
             return
-        if packet.get('_gpt_scan_policy_version')!=RULEBOOK_VERSION:
+        if packet.get('_gpt_scan_policy_version')!=RULEBOOK_VERSION or packet.get('superbrain_build')!=_sb8_build:
             st.caption('Ask GPT: scan again under the current verified rulebook.')
             return
         if packet.get('_gpt_campaign_changed'):
@@ -4414,7 +4424,9 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                 ctx=_sb_authoritative_edge_context(packet)
                 # Raw book is already inside the selected EDGE row. Remove its
                 # duplicate parsed representation to stay within Sheet limits.
-                edge={k:v for k,v in ctx.items() if k!='raw'}
+                edge={k:v for k,v in ctx.items() if k not in ('raw','hurdles')}
+                # Preserve full raw source once; do not duplicate large arrays in a Sheet cell.
+                edge['row']={k:v for k,v in (edge.get('row') or {}).items() if v not in ('',None)}
                 live=((packet.get('odme_outcome') or {}).get('result') or {}) if packet.get('odme_live') else {}
                 fields=('ts','tilt','spot','poc','value_area_low','value_area_high','ce_wall','pe_wall',
                         'safer_sell_ce','safer_sell_pe','scores','poc_move','ce_wall_move','pe_wall_move',
@@ -4422,7 +4434,7 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                         'premium_alert','itm_caution','path_risk','ce_action','pe_action','future_ltp',
                         'future_symbol','future_expiry','future_feed_time','future_trade_time',
                         'future_mapping_reason','option_expiry_used_for_mapping','anchor_snapshot_ts',
-                        'directional_bias')
+                        'directional_bias','upside_expansion_band','downside_expansion_band','upside_expansion_score','downside_expansion_score')
                 summary={k:live[k] for k in fields if k in live}
                 option_enabled=bool((packet.get('mapping') or {}).get('odme_scan_enabled'))
                 active=[t for t in packet.get('open_trades') or [] if str(t.get('status','ACTIVE')).upper() not in {'CLOSED','EXIT','TARGET','INVALIDATED','EXPIRED','CANCELLED'}]
@@ -4468,16 +4480,24 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                     # Transport only the same-scan assessment supplied by ODME.
                     # build_row applies its existing matching-expiry/completeness gate.
                     assessment=live.get('assessment', {}) if isinstance(live.get('assessment'), dict) else {},
-                    level_map=_sb_combined_level_ladder(_sj_exact_odme_packet(packet),packet.get('analysis') or {}) if option_enabled and _sj_verified_odme(packet) else {},
+                    level_map={},  # No legacy ranking or grade calculation in V8 handoff.
                     entries=packet.get('_gpt_entry_reference') or [],
-                    campaigns={'trades':active,'app_management':packet.get('_gpt_campaign_reference') or []},
-                    context={'session':session_status(str(packet.get('instrument') or '')),
+                    campaigns={'trades':active,'verified':packet.get('exposure_verified') is True,'error':packet.get('exposure_error',''),'app_management':[]},
+                    context={'session':session_status(str(packet.get('instrument') or ''),datetime.fromisoformat(packet['_gpt_completed_at'])),
                              'outlook_reference':outlook_ref,'journey_reference':{},
                              'trend':packet.get('_sb_trend'),'trend_tf':packet.get('_sb_trend_tf'),
                              'trend_observed_at':packet.get('_sb_trend_at'),'market_scan_id':packet.get('_sj_market_scan_id'),
                              'core_compatibility_version':CORE_RULEBOOK_VERSION,'effective_rulebook_version':RULEBOOK_VERSION,
                              'legacy_journey_compatibility_version':LEGACY_JOURNEY_VERSION,
                              'app_level_map_is_reference_only':True,
+                             'sb2_state':packet.get('sb2_state') or {},
+                             'central_hold':packet.get('hold_context') or {},
+                             'sb2_event_index':packet.get('event_index') or [],
+                             'event_index_bounded':True,
+                             'event_ledger_read_verified':packet.get('event_ledger_read_verified') is True,
+                             'edge_error':packet.get('edge_error',''),
+                             'exposure_verified':packet.get('exposure_verified') is True,
+                             'exposure_error':packet.get('exposure_error',''),
                              'execution_ledger':packet.get('_sj_ledger') or {}},
                     strikes=_sb_live_option_strikes(packet) if option_enabled else [])
                 packet['_gpt_prompt']=_gpt_publish(store,row)
@@ -4493,7 +4513,7 @@ def _sb_render_ask_gpt(slot: Any, store: Any, packet: Dict[str, Any]) -> None:
                     'padding:.65rem;border-radius:.5rem;font-weight:600;text-decoration:none;">Ask GPT</a>',
                     unsafe_allow_html=True)
         if packet.get('_gpt_receipt_status')!='READY':
-            st.caption('Review only: Major Trend, live EDGE or ODME not verified.')
+            st.caption('Review only: verify live EDGE, ODME where applicable, and exposure. GPT will apply the current rules.')
         with st.expander('Copy prompt if ChatGPT does not prefill',expanded=False):
             st.code(prompt,language=None)
 
@@ -4717,6 +4737,11 @@ def _sb_render_journey_terminal(store,instrument,packet,gpt_slot):
     if packet.get('_scan_failed'):
         st.warning('Previous scan is historical: refresh failed.')
     _sj_render_trend(packet,ctx)
+    grade=packet.get('hold_context') or {}
+    if grade.get('grade_status')=='ONE_CANDLE_LAG':
+        st.caption('Central Hold Grade: verified previous completed candle; current EDGE revalidation required.')
+    elif grade.get('grade_status')=='UNRESOLVED':
+        st.caption('Central Hold Grade unavailable for current zones; affected decisions remain unresolved.')
     # Keep actual ledger evidence even if Major Trend is unavailable (review only).
     if not packet.get('_gpt_prompt') and _gpt_recent(packet.get('_gpt_completed_at')) and not packet.get('_scan_failed'):
         _sj_execution_ledger(store,packet)
@@ -4758,7 +4783,7 @@ def render_public_superbrain() -> None:
                  str(rule_gate.get('reason') or f"Sheet version {rule_gate.get('version')}, status {rule_gate.get('state')}; app needs {RULEBOOK_VERSION}."))
         return
     if instruments is None or instruments.empty:
-        st.info("No active EDGE instruments in TV_TEST_CURRENT.")
+        st.info("No active EDGE instruments in SB2_CURRENT. Enable the V8 TradingView alert first.")
         return
     instrument=st.selectbox("Instrument",instruments["instrument"].astype(str).tolist(),key="public_superbrain_instrument")
     chosen=instruments[instruments['instrument'].astype(str).eq(instrument)].iloc[0]
