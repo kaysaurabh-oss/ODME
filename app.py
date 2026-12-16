@@ -67,9 +67,9 @@ def _sb_rulebook_gate(store: Any) -> Dict[str, Any]:
         ids=[cell(r,'Rule ID') for r in rules]
         versions={cell(r,'RULEBOOK_VERSION') for r in rules}
         mandatory={'VERSION_GATE','DATA_AUTHORITY','CAMPAIGN_RECORD','CAMPAIGN_RISK','GPT_PROTOCOL',
-                   'MARKET_STORY','PRICE_JOURNEY','PRICE_MAP','ACTION_PRESENTATION','GPT_EVENT_RISK'}
-        # Preserve the verified 97-rule locked layout. Future versions require revalidation.
-        ok=(len(rules)==97 and len(set(ids))==97 and mandatory.issubset(ids)
+                   'MARKET_STORY','PRICE_JOURNEY','PRICE_MAP','ACTION_PRESENTATION','GPT_EVENT_RISK','ST_09'}
+        # Preserve the verified 98-rule locked layout. Future versions require revalidation.
+        ok=(len(rules)==98 and len(set(ids))==98 and mandatory.issubset(ids)
             and versions=={RULEBOOK_VERSION} and all(cell(r,'Status')=='LOCKED' for r in rules)
             and all(all(cell(r,k) for k in required) for r in rules))
         version=next(iter(versions)) if len(versions)==1 else 'UNVERIFIED'
