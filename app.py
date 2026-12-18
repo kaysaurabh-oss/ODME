@@ -4730,6 +4730,28 @@ def _sj_management(packet,ctx,view,ledger,legacy,healthy,odme_verified):
     return action,notes,scalp,records
 
 
+def _sb_render_native_odme_commentary(packet):
+    """Display the same-scan native ODME read only; never an EDGE/GPT verdict."""
+    mapping=packet.get('mapping') or {}
+    if not mapping.get('odme_scan_enabled'):
+        return
+    st.markdown('### ODME Commentary')
+    if packet.get('_scan_failed') or not _gpt_recent(packet.get('_gpt_completed_at')):
+        st.caption('Scan again to view current ODME commentary.')
+        return
+    if not _sj_verified_odme(packet):
+        st.caption('ODME commentary unavailable: complete matching-expiry same-scan data not verified.')
+        return
+    outcome=packet['odme_outcome']
+    result=outcome['result']
+    st.caption('Native ODME read · not SuperBrain trade approval.')
+    st.text(_batch_instrument_summary(str(packet.get('instrument') or ''),str(mapping.get('selected_expiry') or ''),outcome))
+    commentary=str(result.get('commentary') or '')
+    for name in ('ODME Verdict','What Changed','Positioning','Walls','Risk Note'):
+        line=_sb_comment_section(commentary,name)
+        if line:st.write(f'**{name}:** {line}')
+
+
 def _sb_render_journey_terminal(store,instrument,packet,gpt_slot):
     """Scan evidence and immutable handoff only; all judgement belongs to GPT."""
     ctx=_sb_authoritative_edge_context(packet)
@@ -4750,6 +4772,11 @@ def _sb_render_journey_terminal(store,instrument,packet,gpt_slot):
     packet['_gpt_campaign_reference']=[]
     packet['_gpt_entry_reference']=[]
     _sb_render_ask_gpt(gpt_slot,store,packet)
+    # Optional native display only: receipt publication must remain independent.
+    try:
+        _sb_render_native_odme_commentary(packet)
+    except Exception:
+        st.caption('ODME commentary display unavailable; scan and GPT handoff are unchanged.')
     if packet.get('_gpt_prompt'):packet['_sj_published_once']=True
     st.caption(f"Policy {RULEBOOK_VERSION} · scan {packet.get('_sj_market_scan_id')} · completed {packet.get('_gpt_completed_at')} UTC")
 
