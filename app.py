@@ -141,9 +141,7 @@ def init_session() -> None:
 def login_page() -> None:
     inject_css()
     st.title(APP_NAME)
-    st.caption("ODME + TradingView market intelligence terminal")
-
-    render_public_superbrain()
+    st.caption("ODME — Angel option-chain data and scan controls")
 
     st.markdown("---")
     st.subheader("Angel login")
@@ -5952,8 +5950,7 @@ def render_history_management(store: Any, instrument: str) -> None:
     """Authenticated destructive history controls for the selected instrument."""
     with st.expander("History data management", expanded=False):
         st.caption(
-            "Finished-expiry ODME snapshots are cleaned automatically. "
-            "TradingView current state is live truth and is never deleted here."
+            "Finished-expiry ODME snapshots are cleaned automatically."
         )
         history_instruments = {str(instrument).upper().strip()}
         try:
@@ -5961,22 +5958,6 @@ def render_history_management(store: Any, instrument: str) -> None:
             if odme_hist is not None and not odme_hist.empty and "instrument" in odme_hist.columns:
                 history_instruments.update(
                     str(x).upper().strip() for x in odme_hist["instrument"] if str(x).strip()
-                )
-        except Exception:
-            pass
-        try:
-            tv_current = store.load_tv_current()
-            if tv_current is not None and not tv_current.empty and "instrument" in tv_current.columns:
-                history_instruments.update(
-                    str(x).upper().strip() for x in tv_current["instrument"] if str(x).strip()
-                )
-        except Exception:
-            pass
-        try:
-            sb_trades = store.list_superbrain_trades()
-            if sb_trades is not None and not sb_trades.empty and "instrument" in sb_trades.columns:
-                history_instruments.update(
-                    str(x).upper().strip() for x in sb_trades["instrument"] if str(x).strip()
                 )
         except Exception:
             pass
@@ -5990,7 +5971,7 @@ def render_history_management(store: Any, instrument: str) -> None:
         )
         history_types = st.multiselect(
             "History to delete",
-            ["ODME snapshots", "SuperBrain memory + trades"],
+            ["ODME snapshots"],
             key="history_types_delete",
         )
         period = st.selectbox(
@@ -6029,14 +6010,11 @@ def render_history_management(store: Any, instrument: str) -> None:
             disabled=not bool(history_types) or not confirmed or (period == "Custom" and (start_date is None or end_date is None)),
         ):
             deleted_odme = 0
-            deleted_sb = 0
             try:
                 if "ODME snapshots" in history_types:
                     deleted_odme = store.delete_odme_history(history_instrument, start_date, end_date)
-                if "SuperBrain memory + trades" in history_types:
-                    deleted_sb = store.delete_superbrain_history(history_instrument, start_date, end_date)
                 st.success(
-                    f"Deleted {deleted_odme} ODME snapshot(s) and {deleted_sb} SuperBrain memory/trade row(s) for {history_instrument}."
+                    f"Deleted {deleted_odme} ODME snapshot(s) for {history_instrument}."
                 )
             except Exception as exc:
                 st.error(f"History deletion failed: {exc}")
@@ -6046,7 +6024,6 @@ def main_page() -> None:
     inject_css()
     store = get_store()
     app_header(store)
-    render_public_superbrain()
     st.markdown("---")
     render_manual_batch_scan("main")
     st.markdown("---")
@@ -6126,7 +6103,7 @@ def main_page() -> None:
                 "Enable Scan",
                 value=_as_bool(current_setting.get("scan_enabled", False)),
                 key=f"scan_enabled_{instrument}",
-                help="When enabled, this instrument is included whenever Scan All Enabled is pressed and is eligible for scheduled/manual batch ODME scans. Manual SuperBrain scans use the saved expiry whenever one is configured.",
+                help="When enabled, this instrument is included whenever Scan All Enabled is pressed and is eligible for scheduled/manual batch ODME scans.",
             )
 
             if st.button("Save expiry + scan setting", key=f"save_scan_{instrument}", use_container_width=True):
