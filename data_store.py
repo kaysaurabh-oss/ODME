@@ -953,19 +953,7 @@ class GoogleSheetStore(BaseStore):
             if not seeded.empty:
                 sws.update("A2", seeded[INSTRUMENT_COLUMNS].astype(str).fillna("").values.tolist())
 
-        mws = self._worksheet(SUPERBRAIN_TAB, SUPERBRAIN_COLUMNS)
-        mheader = mws.row_values(1)
-        if mheader != SUPERBRAIN_COLUMNS:
-            # Memory is a compact app-owned tab. Preserve any compatible rows when schema evolves.
-            mrecords = mws.get_all_records() if mheader else []
-            mdf = pd.DataFrame(mrecords)
-            for col in SUPERBRAIN_COLUMNS:
-                if col not in mdf.columns:
-                    mdf[col] = ""
-            mws.clear()
-            mws.update("A1", [SUPERBRAIN_COLUMNS])
-            if not mdf.empty:
-                mws.update("A2", mdf[SUPERBRAIN_COLUMNS].astype(str).fillna("").values.tolist())
+        # ODME-only operation: do not create or migrate legacy SuperBrain worksheets.
         self._ensured = True
 
     def append_odme_snapshot(self, result: Dict[str, Any], meta: Dict[str, Any]) -> None:
