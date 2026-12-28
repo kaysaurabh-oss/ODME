@@ -142,10 +142,11 @@ def login_page() -> None:
     inject_css()
     st.title(APP_NAME)
     st.caption("ODME — Angel option-chain data and scan controls")
+    render_public_odme()
 
     st.markdown("---")
     st.subheader("Angel login")
-    st.info("Login is needed only for ODME setup, manual controls and history management.")
+    st.info("Login is needed only to manage instruments, change expiries and scan settings, or manage history.")
 
     with st.form("login_form"):
         totp = st.text_input("Current Angel TOTP", type="password", max_chars=8)
@@ -5848,6 +5849,97 @@ def _batch_instrument_summary(instrument: str, expiry: str, outcome: Dict[str, A
     return "\n".join(lines)
 
 
+
+def _odme_summary_verified(instrument: str, expiry: str, outcome: Dict[str, Any]) -> bool:
+    """The pre-existing batch-scan completeness gate, shared by all ODME summaries."""
+    import re
+    result = outcome.get("result") or {}
+    meta = outcome.get("meta") or {}
+    unfetched = re.search(r"\bunfetched=(\d+)\b", str(meta.get("notes") or ""))
+    return bool(
+        result and not result.get("error") and meta.get("ts")
+        and str(meta.get("instrument") or "").upper() == instrument
+        and str(meta.get("expiry") or "") == expiry
+        and (_sb_num(outcome.get("usable")) or 0) >= 10
+        and (_sb_num(outcome.get("contracts")) or 0) > 0
+        and (_sb_num(outcome.get("future_ltp")) or 0) > 0
+        and unfetched is not None and int(unfetched.group(1)) == 0
+    )
+
+
+def _render_odme_scan_summary(instrument: str, expiry: str, outcome: Dict[str, Any]) -> None:
+    """Show the native ODME read only for the exact verified scan; no EDGE or SB inputs."""
+    meta = outcome.get("meta") or {}
+    st.caption(f"{instrument} | {expiry} | Last scan: {meta.get('ts', 'unavailable')} UTC")
+    if not _odme_summary_verified(instrument, expiry, outcome):
+        st.warning("ODME summary unavailable: complete same-scan option and futures data not verified. Scan again when data is available.")
+        return
+    if outcome.get("saved") is False:
+        st.caption("Market state unchanged; existing snapshot retained.")
+    else:
+        st.caption("ODME snapshot saved to Google Sheets.")
+    try:
+        st.text(_batch_instrument_summary(instrument, expiry, outcome))
+        result = outcome["result"]
+        commentary = str(result.get("commentary") or "").strip()
+        if commentary:
+            with st.expander("Full ODME commentary", expanded=False):
+                st.write(commentary)
+    except Exception as exc:
+        st.warning("ODME scan completed, but summary formatting failed: " + type(exc).__name__)
+
+
+def render_public_odme() -> None:
+    """Public read-only scan controls; automatic Angel login is NOT an admin login."""
+    st.subheader("ODME")
+    try:
+        store = get_store()
+        settings = store.list_instrument_settings(active_only=True)
+        enabled = settings[settings["scan_enabled"].apply(_as_bool)].copy()
+        instruments = _instrument_options(enabled)
+    except Exception as exc:
+        st.error("Cannot load ODME instrument settings. Retry when the data connection is available (" + type(exc).__name__ + ").")
+        return
+    if not instruments:
+        st.info("No enabled instruments. Log in to configure Enable Scan and the saved expiry.")
+        return
+
+    instrument = st.selectbox("Instrument", instruments, key="odme_public_instrument")
+    setting = _setting_for(enabled, instrument)
+    expiry = str(setting.get("selected_expiry") or "").strip()
+    st.caption(f"Saved expiry: {expiry or 'Not set'}")
+    if not expiry:
+        st.warning("Log in to save an expiry for this instrument before scanning.")
+
+    if st.button("Scan now", key="odme_public_scan", type="primary", use_container_width=True, disabled=not bool(expiry)):
+        # Do not retain a previous result after a failed fresh scan or show it for a different expiry.
+        st.session_state["odme_public_outcome"] = None
+        with st.spinner(f"Scanning {instrument} / {expiry} with Angel..."):
+            try:
+                # Reuse the original automatic Angel login workflow. Keep credentials and
+                # the automatic session server-side; do not grant management access.
+                angel = AngelConnector(load_angel_credentials())
+                angel.login_automatic()
+                master = angel.load_instrument_master()
+                if expiry not in _active_expiries(angel.get_option_rows(master, instrument)):
+                    st.error("Saved expiry is not active in the Angel instrument master. Log in and save a valid expiry; ODME will not auto-roll.")
+                else:
+                    outcome = run_odme_scan(store, angel, master, instrument, expiry, save_only_if_changed=True)
+                    st.session_state["odme_public_outcome"] = {
+                        "instrument": instrument, "expiry": expiry, "outcome": outcome
+                    }
+            except AngelSessionError:
+                st.error("Automatic Angel login/session unavailable. Retry, or use the authenticated ODME controls.")
+            except AngelDataError:
+                st.error("Angel option-chain or futures data could not be verified. No current ODME summary is available.")
+            except Exception as exc:
+                st.error("ODME scan failed (" + type(exc).__name__ + "). Retry when the data connection is available.")
+
+    packet = st.session_state.get("odme_public_outcome")
+    if isinstance(packet, dict) and packet.get("instrument") == instrument and packet.get("expiry") == expiry:
+        _render_odme_scan_summary(instrument, expiry, packet["outcome"])
+
+
 def _run_enabled_batch_scan() -> Dict[str, Any]:
     """Immediately scan every active instrument marked Enable Scan."""
     store = get_store()
@@ -5889,18 +5981,7 @@ def _run_enabled_batch_scan() -> Dict[str, Any]:
             # Restore the pre-existing compact native ODME commentary only here.
             # Do not rescan, change expiry, or fall back to a saved result.
             status_line=f"{instrument} | {expiry} | Scan completed | usable OI: {outcome.get('usable', 'unverified')} | saved: {outcome.get('saved')}"
-            result=outcome.get('result') or {}
-            meta=outcome.get('meta') or {}
-            import re
-            unfetched=re.search(r'\bunfetched=(\d+)\b',str(meta.get('notes') or ''))
-            verified=(bool(result) and not result.get('error') and bool(meta.get('ts'))
-                      and str(meta.get('instrument') or '').upper()==instrument
-                      and str(meta.get('expiry') or '')==expiry
-                      and (_sb_num(outcome.get('usable')) or 0)>=10
-                      and (_sb_num(outcome.get('contracts')) or 0)>0
-                      and (_sb_num(outcome.get('future_ltp')) or 0)>0
-                      and unfetched is not None and int(unfetched.group(1))==0)
-            if verified:
+            if _odme_summary_verified(instrument, expiry, outcome):
                 try:
                     blocks.append(_batch_instrument_summary(instrument,expiry,outcome))
                 except Exception as render_error:
@@ -6024,6 +6105,7 @@ def main_page() -> None:
     inject_css()
     store = get_store()
     app_header(store)
+    render_public_odme()
     st.markdown("---")
     render_manual_batch_scan("main")
     st.markdown("---")
@@ -6141,6 +6223,7 @@ def main_page() -> None:
                 res = fetch_analyze_save(store, angel, master, instrument, expiry, force=True)
                 if res and res["usable"] > 0:
                     st.success(f"ODME summary saved. Future LTP: {res.get('future_ltp', 0):,.2f}. Usable OI contracts: {res['usable']}. Comparison uses the latest saved snapshot before today as the fixed anchor. Full chain rows were not saved.")
+                    _render_odme_scan_summary(instrument, expiry, res)
                 elif res:
                     st.warning("Summary saved, but this expiry has no usable OI. Select another active expiry.")
             except AngelSessionError as exc:
@@ -6152,8 +6235,7 @@ def main_page() -> None:
             except Exception as exc:
                 st.error(f"Unexpected fetch error: {exc}")
 
-    # ODME scan results remain saved in the existing Sheets backend.
-    # No forecast, ODME commentary or campaign dashboard is rendered here.
+    # Native ODME summaries use verified results from the requested scan only.
 
 
 def main() -> None:
