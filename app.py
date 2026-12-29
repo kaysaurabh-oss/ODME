@@ -5888,6 +5888,14 @@ def _render_odme_scan_summary(instrument: str, expiry: str, outcome: Dict[str, A
     except Exception as exc:
         st.warning("ODME scan completed, but summary formatting failed: " + type(exc).__name__)
 
+    # Manual checklist reuses this exact verified scan. All checklist interaction
+    # stays inside a browser-local iframe; no Streamlit widget reruns or data calls.
+    try:
+        from quick_trade_check import render_quick_trade_check
+        render_quick_trade_check(instrument, expiry, outcome)
+    except Exception:
+        st.caption("Quick Trade Check unavailable; use the manual rulebook.")
+
 
 def render_public_odme() -> None:
     """Public read-only scan controls; automatic Angel login is NOT an admin login."""
