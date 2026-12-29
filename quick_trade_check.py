@@ -1,11 +1,41 @@
-"""Manual alert checklist: browser-only interaction, no scans, orders or external calls."""
+"""Post-scan manual checklist and append-only, explicitly submitted trade journal."""
 from __future__ import annotations
 
-import json
+import hashlib
 import math
+import re
+import threading
+import uuid
+from datetime import datetime, timezone
+from decimal import Decimal, localcontext
+from pathlib import Path
 
 from odme_config import REFRESH_INTERVAL_SECONDS
 from odme_expansion import expansion_view
+
+JOURNAL_TAB = "MANUAL_TRADE_JOURNAL"
+CHECKLIST_RULEBOOK_VERSION = "MANUAL_TRADING_20261229_V2_DRAFT"
+JOURNAL_COLUMNS = [
+    "record_id", "recorded_at_utc", "instrument", "alert", "proposed_action",
+    "trade_thesis", "odme_expiry", "scan_timestamp_utc", "alert_type", "hold_grade",
+    "aurora_aligned", "fp_bias_aligned", "addition_confirmed", "protection_level",
+    "safer_strike", "structural_sl", "entry", "target", "stop_loss", "rr",
+    "upside_expansion", "downside_expansion", "future_ltp", "execution_status",
+    "checklist_rulebook_version",
+]
+RULES = {
+    "Demand Defence": ("EDGE", "PE", "defence", "Demand zone RUN"),
+    "Supply Defence": ("EDGE", "CE", "defence", "Supply zone RUN"),
+    "Demand RUN": ("EDGE", "CE", "run", "Demand zone reclaim"),
+    "Supply RUN": ("EDGE", "PE", "run", "Supply zone reclaim"),
+    "BUY": ("Trend", "PE", "trend", ""),
+    "BUY+": ("Trend", "PE", "trend", ""),
+    "SELL": ("Trend", "CE", "trend", ""),
+    "SELL+": ("Trend", "CE", "trend", ""),
+}
+GRADES = {"VERY STRONG": 1, "STRONG": 1, "MODERATE": 3}
+VALID_BANDS = {"LOW", "WATCH", "ELEVATED", "HIGH"}
+_WRITE_LOCK = threading.Lock()
 
 
 def _positive_number(value):
@@ -16,250 +46,173 @@ def _positive_number(value):
         return None
 
 
-def _payload(instrument, expiry, outcome):
-    """Called only after the existing app's verified same-scan completeness gate."""
+def _payload(instrument, expiry, outcome, source="public"):
+    """Called only after the app's existing same-scan completeness gate."""
     result = outcome.get("result") or {}
     meta = outcome.get("meta") or {}
     bands = expansion_view(result.get("assessment"))
+    identity = "|".join(map(str, (source, instrument, expiry, meta.get("snapshot_id") or "", meta.get("ts") or "")))
     return {
-        "instrument": str(instrument),
-        "expiry": str(expiry),
+        "instrument": str(instrument), "expiry": str(expiry),
         "scanTime": str(meta.get("ts") or ""),
+        "scanKey": hashlib.sha256(identity.encode()).hexdigest(),
         "maxAgeSeconds": int(REFRESH_INTERVAL_SECONDS),
-        "up": bands["upside_expansion_band"],
-        "down": bands["downside_expansion_band"],
+        "up": bands["upside_expansion_band"], "down": bands["downside_expansion_band"],
         "spot": _positive_number(outcome.get("future_ltp")),
         "saferPE": _positive_number(result.get("safer_sell_pe")),
         "saferCE": _positive_number(result.get("safer_sell_ce")),
     }
 
 
-def render_quick_trade_check(instrument, expiry, outcome):
-    from streamlit.components.v1 import html
+def _fresh(scan):
+    try:
+        stamp = datetime.fromisoformat(scan["scanTime"].replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - stamp).total_seconds()
+        return -60 <= age <= scan["maxAgeSeconds"]
+    except (TypeError, ValueError, KeyError):
+        return False
 
-    # JSON is embedded as data, never interpolated into executable HTML.
-    data = json.dumps(_payload(instrument, expiry, outcome), allow_nan=False)
-    data = data.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
-    html(_HTML.replace("__SCAN_DATA__", data), height=420, scrolling=True)
+
+def _price(value):
+    if not isinstance(value, str) or len(value) > 30 or not re.fullmatch(r"\d+(?:\.\d+)?", value):
+        raise ValueError("Enter three valid positive prices.")
+    n = Decimal(value)
+    if not n.is_finite() or n <= 0:
+        raise ValueError("Prices must be positive.")
+    return n
 
 
-_HTML = r"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
-:root { color-scheme: light dark; font-family: system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-  --bg:#ffffff; --ink:#17212f; --muted:#536275; --line:#d6dee7; --button:#173e78; --buttonText:#fff;
-  --good:#126343; --goodBg:#e6f5ed; --bad:#a52630; --badBg:#ffe8e9; --caution:#855400; --cautionBg:#fff1d1; }
-@media(prefers-color-scheme:dark) { :root { --bg:#171c26; --ink:#edf2f7; --muted:#aab7c8; --line:#3d495a;
-  --button:#3568b5; --good:#8de1b8; --goodBg:#1b3b33; --bad:#ffb1b4; --badBg:#482a31; --caution:#ffdb86; --cautionBg:#42351b; } }
-* { box-sizing:border-box; }
-body { margin:0; padding:2px; background:transparent; color:var(--ink); font-size:16px; line-height:1.4; }
-#panel { width:100%; max-width:540px; margin:0 auto; padding:16px; border:1px solid var(--line); border-radius:13px; background:var(--bg); }
-header { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:9px; }
-h1 { font-size:19px; margin:0; font-weight:700; letter-spacing:-.025em; }
-h2 { font-size:18px; font-weight:650; margin:10px 0 14px; }
-p { margin:8px 0; } .small { color:var(--muted); font-size:13px; } .subline { font-size:14px; color:var(--muted); margin-bottom:8px; }
-.path { margin:9px 0 3px; font-size:14px; color:var(--muted); overflow-wrap:anywhere; }
-label { font-weight:600; display:block; margin:11px 0 5px; font-size:14px; }
-select,input { width:100%; min-height:44px; font-family:inherit; font-size:16px; padding:9px 10px; color:var(--ink); background:var(--bg);
- border:1px solid var(--line); border-radius:7px; }
-button { font-family:inherit; font-size:16px; font-weight:650; min-height:44px; padding:9px 14px; cursor:pointer; border:1px solid var(--line);
- border-radius:8px; color:var(--ink); background:var(--bg); width:100%; margin-top:9px; }
-button.primary { background:var(--button); border-color:var(--button); color:var(--buttonText); }
-button:disabled { cursor:not-allowed; opacity:.42; }
-button.back { width:auto; min-height:30px; font-weight:550; padding:3px 8px; font-size:14px; margin:0; }
-button:focus-visible,select:focus-visible,input:focus-visible { outline:3px solid #5999f1; outline-offset:2px; }
-.status { border-radius:7px; padding:9px 11px; font-size:14px; font-weight:650; margin-top:9px; }
-.good { color:var(--good); background:var(--goodBg); }
-.bad { color:var(--bad); background:var(--badBg); }
-.caution { color:var(--caution); background:var(--cautionBg); }
-.result { font-size:25px; font-weight:750; letter-spacing:-.035em; margin:14px 0 9px; }
-.detail { padding-top:9px; border-top:1px solid var(--line); }
-.prices { display:grid; grid-template-columns:1fr; gap:0; }
-@media(min-width:430px) { .prices { grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; } }
-</style>
-</head>
-<body>
-<section id="panel" aria-label="Quick Trade Check">
-<header><h1>Quick Trade Check</h1><button id="back" class="back" type="button" hidden>Back</button></header>
-<div class="subline" id="context"></div>
-<div id="path" class="path"></div>
-<div id="content" aria-live="polite"></div>
-</section>
-<script type="application/json" id="scan-data">__SCAN_DATA__</script>
-<script>
-"use strict";
-/* Pure rules — shared by the browser UI and the offline tests. */
-const RULES = Object.freeze({
-  "Demand Defence": {side:"PE", type:"defence", stop:"Demand zone RUN"},
-  "Supply Defence": {side:"CE", type:"defence", stop:"Supply zone RUN"},
-  "Demand RUN": {side:"CE", type:"run", stop:"Demand zone reclaim"},
-  "Supply RUN": {side:"PE", type:"run", stop:"Supply zone reclaim"},
-  "BUY": {side:"PE", type:"trend", direction:"BUY"},
-  "BUY+": {side:"PE", type:"trend", direction:"BUY", addition:true},
-  "SELL": {side:"CE", type:"trend", direction:"SELL"},
-  "SELL+": {side:"CE", type:"trend", direction:"SELL", addition:true}
-});
-const GRADES = Object.freeze({"VERY STRONG":1,"STRONG":1,"MODERATE":3,"WEAK":null});
-const BANDS = new Set(["LOW","WATCH","ELEVATED","HIGH"]);
-function expansionGate(event, scan) {
-  const rule=RULES[event];
-  if (!rule) return {ok:false, reason:"Select a valid alert."};
-  const band=rule.side==="PE" ? scan.down : scan.up;
-  const name=rule.side==="PE" ? "Downside" : "Upside";
-  if (band==="ELEVATED" || band==="HIGH")
-    return {ok:false, reason:name+" expansion "+band+" — adverse.", name,band};
-  if (!BANDS.has(scan.up) || !BANDS.has(scan.down))
-    return {ok:false, reason:"Both ODME expansion bands must be verified.", name,band};
-  return {ok:true, reason:name+" expansion "+band+" — clear", name,band};
-}
-function positive(value) {
-  return typeof value==="number" && Number.isFinite(value) && value>0;
-}
-function saferBoundary(event, scan) {
-  const rule=RULES[event], side=rule?.side;
-  const strike=side==="PE" ? scan.saferPE : scan.saferCE;
-  if (!positive(strike) || !positive(scan.spot) || (side==="PE" ? strike>=scan.spot : strike<=scan.spot))
-    return null;
-  return strike;
-}
-function scanIsUsable(scan, now=Date.now()) {
-  let stamp=String(scan.scanTime || "").trim();
-  if (!stamp) return false;
-  // The ODME source uses UTC ISO timestamps; tolerate a timestamp without zone as UTC.
-  if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(stamp)) stamp += "Z";
-  const t=Date.parse(stamp), age=now-t;
-  return Number.isFinite(t) && age >= -60000 &&
-    positive(scan.maxAgeSeconds) && age <= scan.maxAgeSeconds*1000;
-}
-function rrResult(direction, e, t, s) {
-  const values=[e,t,s].map(v=>String(v).trim());
-  if (!values.every(v=>/^\d+(?:\.\d+)?$/.test(v) && Number.isFinite(Number(v)) && Number(v)>0 && v.length<=30))
-    return {ok:false, reason:"Enter three valid positive prices."};
-  // Decimal integer conversion avoids a floating-point false rejection of exact 1:1.
-  const scale=Math.max(...values.map(v=>(v.split(".")[1] || "").length));
-  const n=values.map(v=>{ const [a,b=""]=v.split("."); return BigInt(a+b.padEnd(scale,"0")); });
-  const [entry,target,stop]=n;
-  const risk=direction==="BUY" ? entry-stop : stop-entry;
-  const reward=direction==="BUY" ? target-entry : entry-target;
-  if (!["BUY","SELL"].includes(direction) || risk<=0n || reward<=0n)
-    return {ok:false, reason:direction==="BUY" ? "BUY requires SL < entry < target." : "SELL requires target < entry < SL."};
-  const ratio=Number(reward)/Number(risk);
-  if (!Number.isFinite(ratio)) return {ok:false,reason:"R:R could not be calculated."};
-  return {ok:reward>=risk, preferred:reward>=2n*risk, ratio, reason:reward<risk ? "R:R below 1.":""};
-}
-</script>
-<script>
-"use strict";
-const scan=JSON.parse(document.getElementById("scan-data").textContent);
-let state={type:"",event:"",grade:"",step:"type",history:[],entry:"",target:"",sl:"",aurora:"",additionConfirmed:false};
-const panel=document.getElementById("content"), path=document.getElementById("path"), back=document.getElementById("back");
-const typeOptions=["EDGE","Trend"];
-const eventOptions={EDGE:["Demand Defence","Supply Defence","Demand RUN","Supply RUN"],Trend:["BUY","SELL","BUY+","SELL+"]};
-const make=(tag, text, cls)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el;};
-function add(tag,text,cls) {const el=make(tag,text,cls);panel.append(el);return el;}
-function btn(text, fn, primary=false) {let b=make("button",text,primary?"primary":"");b.type="button";b.addEventListener("click",fn);panel.append(b);return b;}
-function showStatus(ok,text){add("div",text,"status "+(ok?"good":"bad"));}
-function go(step){state.history.push(state.step);state.step=step;render();}
-function backOne(){const prev=state.history.pop();if(prev){state.step=prev;render();}}
-function reset(){state={type:"",event:"",grade:"",step:"type",history:[],entry:"",target:"",sl:"",aurora:"",additionConfirmed:false};render();}
-function choice(label,options,current,fn){
-  let lab=add("label",label);lab.htmlFor="choice";
-  let select=make("select");select.id="choice";
-  const placeholder=make("option","Select…");placeholder.value="";placeholder.disabled=true;select.append(placeholder);
-  for(const val of options){const o=make("option",val);o.value=val;select.append(o);}
-  select.value=options.includes(current)?current:"";panel.append(select);
-  const next=btn("Continue",()=>fn(select.value),true);next.disabled=!select.value;
-  select.addEventListener("change",()=>{next.disabled=!select.value;});
-}
-function noTrade(reason){add("div","NO TRADE","result");showStatus(false,reason);btn("Start over",reset);}
-function chooseEvent(event){
-  state.event=event;state.grade="";state.aurora="";state.additionConfirmed=false;state.entry="";state.target="";state.sl="";
-  const gate=expansionGate(event,scan);
-  if(!gate.ok){go("expansion-block");return;}
-  const rule=RULES[event];
-  if(rule.type==="defence")go("grade");
-  else if(rule.type==="run")go("option");
-  else if(rule.addition)go("addition");
-  else go("aurora");
-}
-function showOption(){
-  const rule=RULES[state.event];
-  const rank=rule.type==="defence"?GRADES[state.grade]:2;
-  if(!rank){noTrade("WEAK or unconfirmed hold does not qualify.");return;}
-  const safer=saferBoundary(state.event,scan);
-  if(safer===null){noTrade("ODME safer strike missing or on the wrong side of the scan price.");return;}
-  add("div","SELL "+rule.side+" — Level "+rank,"result");
-  add("div",rule.type==="trend"?"Non-Arrival · conditional plan":"Zone alert · conditional plan","small");
-  add("p","Protection: Level "+rank+" or farther; "+(rule.side==="PE"?"at or below ":"at or above ")+safer.toLocaleString("en-IN",{maximumFractionDigits:8})+" (ODME safer "+rule.side+").","detail");
-  if(rule.stop)add("p","Structural SL: "+rule.stop);
-  else add("p","Set protective exit plan before entry.");
-  add("p","Verify the chart level, listed strike, holding-window protection, quote and risk. No automatic orders.","small");
-  btn("Start over",reset);
-}
-function showRR(){
-  add("h2","Entry, target & SL");
-  let grid=add("div",undefined,"prices");
-  for(const [name,label] of [["entry","Entry price"],["target","Opposing zone target"],["sl","AURORA SL"]]){
-    const col=make("div");const l=make("label",label);l.htmlFor=name;const inp=make("input");inp.id=name;inp.type="number";inp.step="any";inp.min="0";inp.inputMode="decimal";inp.value=state[name];inp.placeholder="Price";
-    inp.addEventListener("input",()=>{state[name]=inp.value;check.disabled=![state.entry,state.target,state.sl].every(v=>v.trim()!=="");});
-    col.append(l,inp);grid.append(col);
-  }
-  const check=btn("Check R:R",()=>go("rr-result"),true);check.disabled=![state.entry,state.target,state.sl].every(v=>v.trim()!=="");
-}
-function render(){
-  panel.replaceChildren();back.hidden=state.history.length===0;back.onclick=backOne;
-  const context=document.getElementById("context");
-  context.textContent=scan.instrument+" · "+scan.expiry+" · Scan "+scan.scanTime;
-  path.textContent=[state.type,state.event,state.grade].filter(Boolean).join(" · ");
-  if(!scanIsUsable(scan)){back.hidden=true;add("div","Scan again","result");showStatus(false,"Current ODME scan is missing or expired. Use the existing Scan now button.");return;}
-  if(state.event && state.step!=="event" && state.step!=="type"){
-    const gate=expansionGate(state.event,scan);
-    if(!gate.ok){noTrade(gate.reason);return;}
-    showStatus(true,gate.reason);
-  }
-  switch(state.step){
-    case "type":
-      choice("Alert type",typeOptions,state.type,v=>{state.type=v;state.event="";state.grade="";go("event");});
-      add("p","Chart eligibility and existing exposure checked manually.","small");break;
-    case "event": choice("Alert received",eventOptions[state.type],state.event,chooseEvent);break;
-    case "grade": choice("Hold Grade",Object.keys(GRADES),state.grade,v=>{state.grade=v;go("option");});break;
-    case "expansion-block": noTrade(expansionGate(state.event,scan).reason);break;
-    case "addition":
-      add("h2","Matching position and add risk confirmed?");
-      btn("Yes",()=>{state.additionConfirmed=true;go("aurora");},true);
-      btn("No / Unsure",()=>go("addition-block"));break;
-    case "addition-block":noTrade("BUY+ / SELL+ requires matching actual exposure and independent add eligibility.");break;
-    case "aurora":
-      add("h2","Renko AURORA aligned on execution TF?");
-      btn("Yes",()=>{state.aurora="yes";go("rr");},true);
-      btn("No",()=>{state.aurora="no";go("fp");});
-      btn("Not confirmed",()=>go("aurora-unknown"));break;
-    case "aurora-unknown":noTrade("Verify AURORA on execution TF first.");break;
-    case "rr":showRR();break;
-    case "rr-result":{
-      const rule=RULES[state.event];const rr=rrResult(rule.direction,state.entry,state.target,state.sl);
-      if(rr.ratio!==undefined)add("div","R:R "+rr.ratio.toLocaleString("en-IN",{maximumFractionDigits:4})+" : 1","result");
-      if(!rr.ok){noTrade(rr.reason);break;}
-      add("div",rr.preferred?"Preferred R:R":"R:R allowed","status "+(rr.preferred?"good":"caution"));
-      add("h2",rule.direction==="BUY"?"Cash / Futures LONG":"Cash / Futures SHORT");
-      add("p","Entry: "+state.entry+" · Target: "+state.target+" · SL: "+state.sl);
-      add("p","Confirm suitable instrument, actual entry, costs, margin, exposure and risk before execution.","small");
-      btn("Start over",reset);break;
-    }
-    case "fp":
-      add("h2","FP Bias aligned with the signal?");
-      btn("Yes",()=>go("option"),true);
-      btn("No / Unsure",()=>go("fp-block"));break;
-    case "fp-block":noTrade("FP Bias does not confirm the signal.");break;
-    case "option":showOption();break;
-  }
-}
-render();
-// Check stale scan only when interacting or returning to the page; no timers or network polling.
-window.addEventListener("focus",()=>{if(!scanIsUsable(scan))render();});
-</script>
-</body>
-</html>"""
+def _journal_row(scan, request):
+    """Recompute eligibility from the server-owned scan and bounded user inputs."""
+    if not isinstance(request, dict) or request.get("scanKey") != scan["scanKey"]:
+        raise ValueError("The recorded trade does not match the current scan.")
+    if not _fresh(scan):
+        raise ValueError("Scan expired. Scan again before recording a new trade.")
+    identifier = request.get("recordId")
+    try:
+        if str(uuid.UUID(identifier)) != identifier:
+            raise ValueError
+    except (TypeError, ValueError, AttributeError):
+        raise ValueError("Invalid record identifier.") from None
+    if type(request.get("attempt")) is not int or not 1 <= request["attempt"] <= 100:
+        raise ValueError("Invalid record attempt.")
+    thesis = request.get("thesis")
+    if not isinstance(thesis, str) or not thesis.strip() or len(thesis) > 4000:
+        raise ValueError("Enter a trade thesis (up to 4,000 characters).")
+    event = request.get("event")
+    if not isinstance(event, str) or event not in RULES:
+        raise ValueError("Invalid alert.")
+    alert_type, side, kind, structural = RULES[event]
+    if not {scan["up"], scan["down"]} <= VALID_BANDS or (scan["down"] if side == "PE" else scan["up"]) not in {"LOW", "WATCH"}:
+        raise ValueError("Current adverse expansion gate has not passed.")
+    grade = aurora = fp = add = rank = safer = entry = target = stop = rr = ""
+    is_option = True
+    if kind == "defence":
+        grade = request.get("grade")
+        if not isinstance(grade, str) or grade not in GRADES:
+            raise ValueError("Hold grade does not qualify.")
+        rank = GRADES[grade]
+    elif kind == "run":
+        rank = 2
+    else:
+        if event.endswith("+"):
+            if request.get("additionConfirmed") is not True:
+                raise ValueError("Matching exposure and add risk not confirmed.")
+            add = "YES"
+        aurora = request.get("aurora")
+        if aurora == "yes":
+            aurora = "YES"
+            is_option = False
+            entry, target, stop = [_price(request.get(k)) for k in ("entry", "target", "sl")]
+            with localcontext() as ctx:
+                ctx.prec = 80
+                if event.startswith("BUY"):
+                    risk, reward = entry - stop, target - entry
+                else:
+                    risk, reward = stop - entry, entry - target
+                if risk <= 0 or reward <= 0 or reward < risk:
+                    raise ValueError("Directional R:R gate has not passed.")
+                rr = float(reward / risk)
+            entry, target, stop = map(float, (entry, target, stop))
+            structural = "Execution-TF Renko AURORA SL"
+        elif aurora == "no" and request.get("fpBias") == "yes":
+            aurora, fp, rank = "NO", "YES", 2
+            structural = "Manual protective exit plan"
+        else:
+            raise ValueError("AURORA/FP Bias route does not qualify.")
+    if is_option:
+        safer = scan["saferPE"] if side == "PE" else scan["saferCE"]
+        spot = scan["spot"]
+        if not safer or not spot or (side == "PE" and safer >= spot) or (side == "CE" and safer <= spot):
+            raise ValueError("Valid ODME safer boundary missing.")
+        action = f"SELL {side} — Level {rank}"
+    else:
+        action = "Cash / Futures LONG" if event.startswith("BUY") else "Cash / Futures SHORT"
+    return [
+        identifier, datetime.now(timezone.utc).isoformat(timespec="seconds"), scan["instrument"],
+        event, action, thesis.strip(), scan["expiry"], scan["scanTime"], alert_type,
+        grade, aurora, fp, add, rank, safer, structural, entry, target, stop, rr,
+        scan["up"], scan["down"], scan["spot"], "MANUAL THESIS / FILL UNVERIFIED",
+        CHECKLIST_RULEBOOK_VERSION,
+    ]
+
+
+def _append_trade(row, store):
+    """Append RAW, verify schema, and reconcile an ambiguous retry by its unique ID."""
+    if not hasattr(store, "sheet"):
+        raise RuntimeError("Google Sheets storage is not configured.")
+    with _WRITE_LOCK:
+        ws = store.sheet.worksheet(JOURNAL_TAB)
+        if ws.row_values(1) != JOURNAL_COLUMNS:
+            raise RuntimeError("Trade journal header does not match the expected schema.")
+        if row[0] in ws.col_values(1):
+            return
+        response = ws.append_row(row, value_input_option="RAW", insert_data_option="INSERT_ROWS", table_range="A1:Y")
+        updates = response.get("updates", {}) if isinstance(response, dict) else {}
+        if updates.get("updatedRows") != 1:
+            # Do not blindly append on an ambiguous outcome.
+            if row[0] not in ws.col_values(1):
+                raise RuntimeError("Google Sheets did not confirm the journal write.")
+
+
+def render_quick_trade_check(instrument, expiry, outcome, source="public"):
+    import streamlit as st
+    from streamlit.components.v1 import declare_component
+    from data_store import get_store
+
+    scan = _payload(instrument, expiry, outcome, source)
+    key = "quick_trade_check_" + scan["scanKey"]
+    component = declare_component(
+        "odme_quick_trade_check", path=str(Path(__file__).resolve().parent / "quick_trade_check_frontend")
+    )
+    receipts = st.session_state.setdefault("quick_trade_receipts", {})
+    receipt = receipts.get(key)
+    request = component(scan=scan, receipt=receipt, default=None, key=key)
+    if not isinstance(request, dict):
+        return
+    rid, attempt = request.get("recordId"), request.get("attempt")
+    if not isinstance(rid, str) or len(rid) > 36 or type(attempt) is not int:
+        return  # Reject non-protocol values without creating a rerun loop.
+    if receipt and receipt.get("recordId") == rid and receipt.get("attempt") == attempt:
+        return  # A Streamlit rerun must never append the same submission again.
+    try:
+        row = _journal_row(scan, request)
+        _append_trade(row, get_store())
+        result = {"ok": True, "message": "Trade thesis recorded."}
+    except ValueError as exc:
+        result = {"ok": False, "message": str(exc)}
+    except Exception:
+        result = {"ok": False, "message": "Record not confirmed. Retry to reconcile the same record; no automatic retry."}
+    # Echo bounded user inputs only to their own component, to restore after remount.
+    bounded = {k: v for k, v in request.items() if k in {
+        "recordId", "attempt", "scanKey", "event", "grade", "aurora", "fpBias",
+        "additionConfirmed", "entry", "target", "sl", "thesis"
+    } and (type(v) in (str, int, bool)) and len(str(v)) <= 4000}
+    receipts[key] = {**result, "recordId": rid if isinstance(rid,str) else "",
+                     "attempt": attempt if type(attempt) is int else 0, "request": bounded}
+    # Keep only recent scan receipts. The Sheet record ID remains the retry authority.
+    while len(receipts) > 30:
+        receipts.pop(next(iter(receipts)))
+    st.rerun()
