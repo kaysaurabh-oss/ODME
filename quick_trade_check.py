@@ -251,10 +251,11 @@ def _select(state, scan, field, value):
             _go(state, "grade")
         elif RULES[value][2] == "run":
             _go(state, "option")
-        elif value.endswith("+"):
-            _go(state, "addition")
         else:
-            _go(state, "aurora")
+            # Seed the intended entry from this exact verified ODME scan once.
+            # Subsequent price edits stay with the user; no new data request.
+            state["entry"] = _num_text(scan.get("spot"))
+            _go(state, "addition" if value.endswith("+") else "aurora")
     elif field == "grade" and value in [*GRADES, "WEAK"]:
         _clear_record(state)
         state["grade"] = value
