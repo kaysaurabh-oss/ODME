@@ -5867,7 +5867,7 @@ def _odme_summary_verified(instrument: str, expiry: str, outcome: Dict[str, Any]
     )
 
 
-def _render_odme_scan_summary(instrument: str, expiry: str, outcome: Dict[str, Any]) -> None:
+def _render_odme_scan_summary(instrument: str, expiry: str, outcome: Dict[str, Any], *, quick_source: str = "public") -> None:
     """Show the native ODME read only for the exact verified scan; no EDGE or SB inputs."""
     meta = outcome.get("meta") or {}
     st.caption(f"{instrument} | {expiry} | Last scan: {meta.get('ts', 'unavailable')} UTC")
@@ -5892,7 +5892,7 @@ def _render_odme_scan_summary(instrument: str, expiry: str, outcome: Dict[str, A
     # stays inside a browser-local iframe; no Streamlit widget reruns or data calls.
     try:
         from quick_trade_check import render_quick_trade_check
-        render_quick_trade_check(instrument, expiry, outcome)
+        render_quick_trade_check(instrument, expiry, outcome, source=quick_source)
     except Exception:
         st.caption("Quick Trade Check unavailable; use the manual rulebook.")
 
@@ -6226,12 +6226,13 @@ def main_page() -> None:
         fetch = st.button("Fetch Live + Save ODME Summary", type="primary")
 
     if fetch:
+        st.session_state["odme_admin_outcome"] = None
         with st.spinner("Fetching live Angel chain and saving ODME summary..."):
             try:
                 res = fetch_analyze_save(store, angel, master, instrument, expiry, force=True)
                 if res and res["usable"] > 0:
                     st.success(f"ODME summary saved. Future LTP: {res.get('future_ltp', 0):,.2f}. Usable OI contracts: {res['usable']}. Comparison uses the latest saved snapshot before today as the fixed anchor. Full chain rows were not saved.")
-                    _render_odme_scan_summary(instrument, expiry, res)
+                    st.session_state["odme_admin_outcome"] = {"instrument": instrument, "expiry": expiry, "outcome": res}
                 elif res:
                     st.warning("Summary saved, but this expiry has no usable OI. Select another active expiry.")
             except AngelSessionError as exc:
@@ -6242,6 +6243,11 @@ def main_page() -> None:
                 st.info("ODME did not save a snapshot because the live data was not verified. Try another expiry/instrument or fetch again after Angel quotes update.")
             except Exception as exc:
                 st.error(f"Unexpected fetch error: {exc}")
+
+    # Keep the same verified scan visible on the explicit Record Trade component rerun.
+    admin_packet = st.session_state.get("odme_admin_outcome")
+    if isinstance(admin_packet, dict) and admin_packet.get("instrument") == instrument and admin_packet.get("expiry") == expiry:
+        _render_odme_scan_summary(instrument, expiry, admin_packet["outcome"], quick_source="admin")
 
     # Native ODME summaries use verified results from the requested scan only.
 
