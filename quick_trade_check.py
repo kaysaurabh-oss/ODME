@@ -336,6 +336,12 @@ def _num_text(value):
         return ""
 
 
+def _directional_sl_instruction(event):
+    if RULES[event][2]=="defence":
+        return "SL: Use the structural zone invalidation — not AURORA."
+    return "SL: Use the actual Renko AURORA SL on your execution timeframe."
+
+
 def _rr_state(state):
     if not all(state[k] for k in ("entry", "target", "sl")):
         return None, "Enter entry, target and SL."
@@ -518,6 +524,8 @@ def _render_native(scan):
         elif step == "rr":
             st.markdown("**Entry, target & SL**")
             sl_label = "Structural zone SL" if scan.get("mode","VERIFIED")!="VERIFIED" and RULES[state["event"]][2]=="defence" else "AURORA SL"
+            if scan.get("mode")=="ODME_NOT_REQUESTED":
+                st.caption(_directional_sl_instruction(state["event"]))
             fields = [("entry", "Entry price"), ("target", "Opposing zone target"), ("sl", sl_label)]
             price_keys = []
             for field, label in fields:
