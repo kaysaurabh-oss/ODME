@@ -15,6 +15,8 @@ from odme_expansion import expansion_view
 
 JOURNAL_TAB = "MANUAL_TRADE_JOURNAL"
 CHECKLIST_RULEBOOK_VERSION = "MANUAL_TRADING_20270101_V3_DRAFT"
+NO_SCAN_RULE = "ODME_NOT_REQUESTED is an explicit user-selected non-ODME directional-only checklist without an ODME scan."
+DIRECTIONAL_ONLY_MODES = {"NO_OPTIONS", "ODME_UNAVAILABLE", "ODME_NOT_REQUESTED"}
 JOURNAL_COLUMNS = [
     "record_id", "recorded_at_utc", "instrument", "alert", "proposed_action",
     "trade_thesis", "odme_expiry", "scan_timestamp_utc", "alert_type", "hold_grade",
@@ -52,9 +54,11 @@ def _payload(instrument, expiry, outcome, source="public"):
     meta = outcome.get("meta") or {}
     bands = expansion_view(result.get("assessment"))
     identity = "|".join(map(str, (source, instrument, expiry, meta.get("snapshot_id") or "", meta.get("ts") or "")))
+    no_scan = outcome.get("odme_status") == "ODME_NOT_REQUESTED"
     return {
         "instrument": str(instrument), "expiry": str(expiry),
-        "scanTime": str(meta.get("ts") or ""),
+        "scanTime": "" if no_scan else str(meta.get("ts") or ""),
+        "checkTime": str(meta.get("ts") or ""),
         "mode": outcome.get("odme_status", "VERIFIED"),
         "reason": str(outcome.get("odme_reason") or ""),
         "scanKey": hashlib.sha256(identity.encode()).hexdigest(),
@@ -68,7 +72,7 @@ def _payload(instrument, expiry, outcome, source="public"):
 
 def _fresh(scan):
     try:
-        stamp = datetime.fromisoformat(scan["scanTime"].replace("Z", "+00:00"))
+        stamp = datetime.fromisoformat((scan.get("checkTime") if scan.get("mode")=="ODME_NOT_REQUESTED" else scan["scanTime"]).replace("Z", "+00:00"))
         if stamp.tzinfo is None:
             stamp = stamp.replace(tzinfo=timezone.utc)
         age = (datetime.now(timezone.utc) - stamp).total_seconds()
@@ -91,7 +95,7 @@ def _journal_row(scan, request):
     if not isinstance(request, dict) or request.get("scanKey") != scan["scanKey"]:
         raise ValueError("The recorded trade does not match the current scan.")
     if not _fresh(scan):
-        raise ValueError("Scan expired. Scan again before recording a new trade.")
+        raise ValueError("Checklist expired. Start a fresh check before recording a new trade." if scan.get("mode")=="ODME_NOT_REQUESTED" else "Scan expired. Scan again before recording a new trade.")
     identifier = request.get("recordId")
     try:
         if str(uuid.UUID(identifier)) != identifier:
@@ -111,7 +115,7 @@ def _journal_row(scan, request):
         raise ValueError("Current adverse expansion gate has not passed.")
     if request.get("battlefield") is not True:
         raise ValueError("Correct battlefield side not confirmed.")
-    fallback = scan.get("mode") in {"NO_OPTIONS", "ODME_UNAVAILABLE"}
+    fallback = scan.get("mode") in DIRECTIONAL_ONLY_MODES
     grade = aurora = fp = add = rank = safer = entry = target = stop = rr = ""
     is_option = not fallback
     if kind == "defence":
@@ -164,7 +168,7 @@ def _journal_row(scan, request):
     ]
 
 
-def manual_policy_gate(store):
+def manual_policy_gate(store, require_no_scan=False):
     """Read the active version from the configured workbook, never a staged tab."""
     if not hasattr(store,"sheet"):
         return False,"Google Sheets storage is not configured."
@@ -179,6 +183,12 @@ def manual_policy_gate(store):
         if actual!=CHECKLIST_RULEBOOK_VERSION:
             display=actual if re.fullmatch(r"MANUAL_TRADING_[A-Za-z0-9_]{1,80}",actual) else "missing/invalid"
             return False,f"Version mismatch: app expects {CHECKLIST_RULEBOOK_VERSION}; active Sheet returned {display}."
+        if require_no_scan:
+            rule=policy.get("A57:K57")
+            if (len(rule)!=1 or len(rule[0])<11 or rule[0][0]!="M_QTC_UNIVERSAL"
+                or NO_SCAN_RULE not in str(rule[0][5]) or rule[0][9]!="APPROVED"
+                or rule[0][10]!=CHECKLIST_RULEBOOK_VERSION):
+                return False,"Non-ODME checklist policy is not confirmed."
         return True,""
     except Exception:
         return False,"Current manual rulebook could not be read."
@@ -189,7 +199,7 @@ def _append_trade(row, store):
     if not hasattr(store, "sheet"):
         raise RuntimeError("Google Sheets storage is not configured.")
     with _WRITE_LOCK:
-        valid,reason=manual_policy_gate(store)
+        valid,reason=manual_policy_gate(store,require_no_scan="ODME_NOT_REQUESTED" in row[23])
         if not valid:
             raise RuntimeError(reason)
         ws = store.sheet.worksheet(JOURNAL_TAB)
@@ -262,9 +272,9 @@ def _gate(scan, event):
     band = scan["down"] if side == "PE" else scan["up"]
     if band in {"HIGH", "ELEVATED"}:
         return False, f"{name} expansion {band} — adverse."
-    if scan.get("mode") in {"NO_OPTIONS", "ODME_UNAVAILABLE"}:
+    if scan.get("mode") in DIRECTIONAL_ONLY_MODES:
         return True, ("No listed options — directional checklist only." if scan["mode"]=="NO_OPTIONS"
-                      else "ODME unavailable — directional checklist only; expansion not cleared.")
+                      else ("ODME not requested — directional checklist only; expansion not cleared." if scan["mode"]=="ODME_NOT_REQUESTED" else "ODME unavailable — directional checklist only; expansion not cleared."))
     if scan.get("mode","VERIFIED") != "VERIFIED" or not {scan["up"], scan["down"]} <= VALID_BANDS:
         return False, "Both ODME expansion bands must be verified."
     return True, f"{name} expansion {band} — clear"
@@ -445,7 +455,10 @@ def _render_native(scan):
 
     with st.container(border=True):
         st.subheader("Quick Trade Check")
-        st.caption(f"{scan['instrument']} · {scan['expiry'] or 'No option expiry'} · {scan['mode']} · Scan {scan['scanTime']}")
+        if scan["mode"]=="ODME_NOT_REQUESTED":
+            st.caption(f"{scan['instrument']} · Directional only · No ODME scan")
+        else:
+            st.caption(f"{scan['instrument']} · {scan['expiry'] or 'No option expiry'} · {scan['mode']} · Scan {scan['scanTime']}")
         if scan.get("reason"):
             st.caption(scan["reason"])
         if state["step"] != "type":
@@ -460,7 +473,7 @@ def _render_native(scan):
         if path:
             st.caption(path)
         if not _fresh(scan) and not receipt.get("ok"):
-            st.warning("Scan expired. Use the existing Scan now button.")
+            st.warning("Checklist expired. Use Restart directional check." if scan["mode"]=="ODME_NOT_REQUESTED" else "Scan expired. Use Scan now.")
             return
         step = state["step"]
         if state["event"] and step not in {"type", "event"}:
