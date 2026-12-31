@@ -19,7 +19,8 @@ try:
 except ImportError:
     sys.modules["requests"]=types.SimpleNamespace()
 from odme_on_demand import (resolve_monthly, parse_nse, parse_mcx, anchor_from_report,
-    fetch_verified_live, prior_weekday, DataUnavailable, NoOptions)
+    fetch_verified_live, prior_weekday, DataUnavailable, NoOptions,
+    parse_samco_mcx, parse_samco_nse, _archive_link, SAMCO_SOURCE)
 from odme_identity import strike_key, exact_key_map
 from odme_engine import analyze_odme
 from quick_trade_check import (_new_state,_select,_answer,_gate,_rr_state,_journal_row,_payload,manual_policy_gate,CHECKLIST_RULEBOOK_VERSION)
@@ -163,6 +164,40 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(ok);self.assertIn("MANUAL_TRADING_20261229_V2_DRAFT",why)
         self.assertFalse(manual_policy_gate(store(None))[0])
         self.assertFalse(manual_policy_gate(object())[0])
+    def test_archive_link_exact_date_and_host(self):
+        href="https://www.samco.in/bse_nse_mcx/datacopy/aGVsbG8"
+        self.assertEqual(_archive_link('<a href="'+href+'">20261230_MCX.csv</a>',"20261230_MCX.csv"),href)
+        for href_bad,label in [(href,"20261229_MCX.csv"),(href.replace("www.samco.in","elsewhere.test"),"20261230_MCX.csv")]:
+            with self.assertRaises(DataUnavailable):
+                _archive_link('<a href="'+href_bad+'">'+label+'</a>',"20261230_MCX.csv")
+    def test_actual_archive_replays(self):
+        for exchange,official,broker,of,bf,roots in [
+            ("MCX","ODME_MCX_FIXTURE","ODME_SAMCO_MCX_FIXTURE",parse_mcx,parse_samco_mcx,
+             ["CRUDEOILM","NATURALGAS","GOLDM","SILVERM","COPPER"]),
+            ("NFO","ODME_NSE_FIXTURE","ODME_SAMCO_NSE_FIXTURE",parse_nse,parse_samco_nse,
+             ["NIFTY","BANKNIFTY","MIDCPNIFTY","RELIANCE","SBIN","IDEA","COALINDIA","ONGC","TATASTEEL"])]:
+            if not (os.getenv(official) and os.getenv(broker)):self.skipTest("Set official and archive fixtures")
+            with self.subTest(exchange=exchange):
+                a=of(pd.read_csv(os.environ[official],low_memory=False),DAY)
+                raw=pd.read_csv(os.environ[broker],low_memory=False)
+                b=bf(raw,DAY)
+                self.assertEqual(b.attrs["anchor_source"],SAMCO_SOURCE)
+                with self.assertRaises(DataUnavailable):bf(raw,date(2026,12,29))
+                with self.assertRaises(DataUnavailable):bf(pd.concat([raw,raw.iloc[:1]],ignore_index=True),DAY)
+                keys=["root","expiry","type","side","strike"]
+                aa=a.sort_values(keys).reset_index(drop=True)
+                bb=b.sort_values(keys).reset_index(drop=True)
+                pd.testing.assert_frame_equal(aa[keys+["oi"]],bb[keys+["oi"]],check_dtype=False)
+                if exchange=="MCX":
+                    pd.testing.assert_frame_equal(aa[["ltp","lot","volume"]],bb[["ltp","lot","volume"]],check_dtype=False)
+                else:
+                    pd.testing.assert_series_equal(aa.volume/aa.lot,bb.volume,check_names=False,check_dtype=False)
+                m=master_from_report(a,exchange)
+                for root in roots:
+                    c=resolve_monthly(m,root,NOW)
+                    self.assertTrue(anchor_from_report(b,c)["key_strikes"])
+                    incomplete=b.drop(b[b.root.eq(root)&b.type.eq("OPT")&b.expiry.eq(c.expiry)&b.side.eq("PE")].index)
+                    with self.assertRaises(DataUnavailable):anchor_from_report(incomplete,c)
     def test_real_nse_report(self):
         path=os.getenv("ODME_NSE_FIXTURE")
         if not path:self.skipTest("Set ODME_NSE_FIXTURE for actual-file replay")
