@@ -1,0 +1,161 @@
+"""Deterministic release tests; use ODME_NSE_FIXTURE/ODME_MCX_FIXTURE for actual EOD replay.
+No credentials, network, orders, Sheet writes or user data are required."""
+import os
+import sys
+import types
+import unittest
+from datetime import date, datetime, timezone
+from pathlib import Path
+import uuid
+import pandas as pd
+
+# The pure data/flow tests may also run in a minimal Python environment.
+try:
+    import streamlit
+except ImportError:
+    sys.modules["streamlit"] = types.SimpleNamespace(cache_data=lambda **kw:lambda f:f)
+try:
+    import requests
+except ImportError:
+    sys.modules["requests"]=types.SimpleNamespace()
+from odme_on_demand import (resolve_monthly, parse_nse, parse_mcx, anchor_from_report,
+    fetch_verified_live, prior_weekday, DataUnavailable, NoOptions)
+from odme_identity import strike_key, exact_key_map
+from odme_engine import analyze_odme
+from quick_trade_check import (_new_state,_select,_answer,_gate,_rr_state,_journal_row,_payload)
+
+NOW=datetime(2026,12,31,8,0,tzinfo=timezone.utc)
+DAY=date(2026,12,30)
+
+def master_from_report(report,exchange):
+    x=report.copy()
+    x=x[x.expiry.notna()].copy()
+    x["name"]=x.root
+    x["symbol"]=x.root+x.expiry.map(lambda d:d.strftime("%d%b%y").upper())+x.strike.astype(str)+x.side
+    x["instrumenttype"]=x.type.map({"OPT":"OPTSTK" if exchange=="NFO" else "OPTFUT","FUT":"FUTSTK" if exchange=="NFO" else "FUTCOM"})
+    x["exch_seg"]=exchange
+    x["token"]=x.report_token if exchange=="NFO" else [str(i+1000) for i in range(len(x))]
+    x["lotsize"]=x.lot
+    x["strike"]=x.strike*100
+    x["expiry"]=x.expiry.map(lambda d:d.strftime("%d%b%Y").upper())
+    return x
+
+def synthetic():
+    rows=[]
+    for i,e in enumerate((date(2027,1,5),date(2027,1,25),date(2027,2,23))):
+        for j,strike in enumerate((8,9,10,10.5,11,12,13)):
+            for side in ("CE","PE"):
+                token=str(100+i*100+j*2+(side=="PE"))
+                rows.append(dict(root="TEST",expiry=e,type="OPT",side=side,strike=strike,
+                    ltp=2,oi=100,lot=10,volume=20,report_token=token,price_basis="test"))
+        if i:
+            rows.append(dict(root="TEST",expiry=e,type="FUT",side="",strike=0,
+                ltp=10.5,oi=100,lot=10,volume=20,report_token=str(999+i),price_basis="test"))
+    return pd.DataFrame(rows)
+
+class QuoteMock:
+    def __init__(self,contracts):
+        self.quotes=[]
+        for _,r in contracts.options.iterrows():
+            self.quotes.append(dict(symbolToken=str(r.token),exchange=contracts.exchange,
+                tradingSymbol=r.symbol,ltp=2,opnInterest=100,tradeVolume=20,exchFeedTime=NOW.isoformat()))
+        f=contracts.future
+        self.quotes.append(dict(symbolToken=str(f.token),exchange=contracts.exchange,
+             tradingSymbol=f.symbol,ltp=10.5,exchFeedTime=NOW.isoformat()))
+    def get_market_data_full(self,*args):
+        return {"fetched":self.quotes,"unfetched":[]}
+
+def receipt(mode="VERIFIED",up="LOW",down="LOW"):
+    return _payload("TEST","25JAN2027",{"odme_status":mode,
+        "meta":{"ts":datetime.now(timezone.utc).isoformat(),"snapshot_id":"fixture"},
+        "future_ltp":100,"result":{"assessment":{"upside_expansion_band":up,"downside_expansion_band":down},
+        "safer_sell_pe":90,"safer_sell_ce":110}})
+
+def request(scan,event,**k):
+    return dict(scanKey=scan["scanKey"],recordId=str(uuid.uuid4()),attempt=1,thesis="Test",
+        event=event,battlefield=True,**k)
+
+class ReleaseTests(unittest.TestCase):
+    def test_decimal_identity(self):
+        self.assertEqual(strike_key(12),"12")
+        self.assertNotEqual(strike_key(12),strike_key(12.5))
+        self.assertEqual(exact_key_map({"12":{"strike":12.5}}),{"12.5":{"strike":12.5}})
+    def test_monthly_and_quote_completeness(self):
+        r=synthetic();m=master_from_report(r,"NFO")
+        c=resolve_monthly(m,"TEST",NOW)
+        self.assertEqual(c.expiry,date(2027,1,25))
+        self.assertEqual(resolve_monthly(m,"TEST",datetime(2027,1,25,11,tzinfo=timezone.utc)).expiry,date(2027,2,23))
+        self.assertTrue(anchor_from_report(r,c)["key_strikes"])
+        q=QuoteMock(c);chain,spot,feed=fetch_verified_live(q,c,NOW)
+        self.assertEqual(len(chain),14);self.assertEqual(spot,10.5)
+        q.quotes.pop(1)
+        with self.assertRaises(DataUnavailable):fetch_verified_live(q,c,NOW)
+        q=QuoteMock(c);q.quotes.append(q.quotes[0])
+        with self.assertRaises(DataUnavailable):fetch_verified_live(q,c,NOW)
+        q=QuoteMock(c);q.quotes[0]["exchFeedTime"]="2026-12-30T10:00:00+00:00"
+        with self.assertRaises(DataUnavailable):fetch_verified_live(q,c,NOW)
+        bad=m.copy();bad.loc[bad.token==str(c.options.iloc[0].token),"strike"]*=100
+        with self.assertRaises(DataUnavailable):anchor_from_report(r,resolve_monthly(bad,"TEST",NOW))
+    def test_fail_closed_and_nonoption(self):
+        self.assertEqual(prior_weekday(date(2027,1,4)),date(2027,1,1))
+        m=master_from_report(synthetic(),"NFO")
+        with self.assertRaises(DataUnavailable):resolve_monthly(m,"UNKNOWN",NOW)
+        with self.assertRaises(NoOptions):resolve_monthly(m[m.instrumenttype.str.startswith("FUT")],"TEST",NOW)
+        scan=receipt("ODME_UNAVAILABLE","HIGH","UNKNOWN")
+        self.assertFalse(_gate(scan,"SELL")[0]);self.assertTrue(_gate(scan,"BUY")[0])
+        self.assertFalse(_gate(receipt("VERIFIED","UNKNOWN","LOW"),"BUY")[0])
+        self.assertFalse(_gate(receipt("VERIFIED","LOW","HIGH"),"Demand Defence")[0])
+    def test_fallback_routes(self):
+        scan=receipt("ODME_UNAVAILABLE","UNKNOWN","UNKNOWN")
+        for event,a,b,c in [("Demand Defence","100","110","90"),("Supply Defence","100","90","110"),
+                             ("Demand RUN","100","90","110"),("Supply RUN","100","110","90"),
+                             ("BUY+","100","110","90"),("SELL+","100","90","110")]:
+            st=_new_state()
+            _select(st,scan,"type","Trend" if event.startswith(("BUY","SELL")) else "EDGE")
+            _select(st,scan,"event",event);self.assertEqual(st["step"],"battlefield")
+            _answer(st,"battlefield","yes")
+            if "Defence" in event:
+                self.assertEqual(st["step"],"grade")
+                _select(st,scan,"grade","MODERATE")
+            else:
+                self.assertEqual(st["step"],"aurora")
+                _answer(st,"aurora","yes")
+            self.assertEqual(st["step"],"rr")
+            st.update(entry=a,target=b,sl=c)
+            self.assertEqual(_rr_state(st)[0],(True,False,1.0))
+            row=_journal_row(scan,request(scan,event,grade=st["grade"],aurora=st["aurora"],entry=a,target=b,sl=c))
+            self.assertIn("Cash / Futures",row[4]);self.assertIn("ODME_UNAVAILABLE",row[23])
+            self.assertNotIn("SELL PE",row[4]);self.assertNotIn("SELL CE",row[4])
+        with self.assertRaises(ValueError):_journal_row(scan,request(scan,"BUY",aurora="no",fpBias="yes",entry="100",target="120",sl="90"))
+        with self.assertRaises(ValueError):_journal_row(scan,request(scan,"Supply Defence",grade="WEAK",entry="100",target="90",sl="110"))
+    def test_existing_option_routes(self):
+        scan=receipt()
+        for event,grade,aurora,fp,expected in [
+            ("Demand Defence","STRONG","","","SELL PE — Level 1"),
+            ("Supply Defence","MODERATE","","","SELL CE — Level 3"),
+            ("Demand RUN","","","","SELL CE — Level 2"),
+            ("BUY+","","no","yes","SELL PE — Level 2"),
+            ("SELL+","","yes","","Cash / Futures SHORT")]:
+            kw=dict(grade=grade,aurora=aurora,fpBias=fp,entry="100",target="90",sl="110")
+            result=_journal_row(scan,request(scan,event,**kw))
+            self.assertEqual(result[4],expected)
+        bad=request(scan,"Demand Defence",grade="STRONG");bad["battlefield"]=False
+        with self.assertRaises(ValueError):_journal_row(scan,bad)
+    def test_real_nse_report(self):
+        path=os.getenv("ODME_NSE_FIXTURE")
+        if not path:self.skipTest("Set ODME_NSE_FIXTURE for actual-file replay")
+        r=parse_nse(pd.read_csv(path,low_memory=False),DAY);m=master_from_report(r,"NFO")
+        for root in ["NIFTY","BANKNIFTY","MIDCPNIFTY","RELIANCE","SBIN","IDEA","COALINDIA","ONGC","TATASTEEL"]:
+            c=resolve_monthly(m,root,NOW);self.assertEqual(c.expiry,date(2027,1,25))
+            a=anchor_from_report(r,c);self.assertTrue(a["key_strikes"])
+            self.assertTrue(all(strike_key(v["strike"])==k for k,v in a["key_strikes"].items()))
+    def test_real_mcx_report(self):
+        path=os.getenv("ODME_MCX_FIXTURE")
+        if not path:self.skipTest("Set ODME_MCX_FIXTURE for actual-file replay")
+        r=parse_mcx(pd.read_csv(path,low_memory=False),DAY);m=master_from_report(r,"MCX")
+        for root,n in [("CRUDEOILM",408),("NATURALGAS",186),("GOLDM",296),("SILVERM",524),("COPPER",126)]:
+            c=resolve_monthly(m,root,NOW);self.assertEqual(len(c.options),n)
+            self.assertTrue(anchor_from_report(r,c)["key_strikes"])
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)
