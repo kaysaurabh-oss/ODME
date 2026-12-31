@@ -23,7 +23,7 @@ from odme_on_demand import (resolve_monthly, parse_nse, parse_mcx, anchor_from_r
     parse_samco_mcx, parse_samco_nse, _archive_url, SAMCO_SOURCE, inspect_nse_upload, uploaded_bhavcopy)
 from odme_identity import strike_key, exact_key_map
 from odme_engine import analyze_odme
-from quick_trade_check import (_new_state,_select,_answer,_gate,_rr_state,_journal_row,_payload,manual_policy_gate,CHECKLIST_RULEBOOK_VERSION,NO_SCAN_RULE,_fresh)
+from quick_trade_check import (_new_state,_select,_answer,_gate,_rr_state,_journal_row,_payload,manual_policy_gate,CHECKLIST_RULEBOOK_VERSION,NO_SCAN_RULE,_fresh,_directional_sl_instruction)
 
 NOW=datetime(2026,12,31,8,0,tzinfo=timezone.utc)
 DAY=date(2026,12,30)
@@ -182,6 +182,24 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("ODME_NOT_REQUESTED",row[23])
         scan["down"]="HIGH"
         self.assertFalse(_gate(scan,"BUY")[0])
+    def test_directional_sl_reminders_and_no_data_route(self):
+        import ast
+        tree=ast.parse(Path(__file__).with_name("app.py").read_text())
+        render=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="_render_on_demand")
+        calls={n.func.attr if isinstance(n.func,ast.Attribute) else n.func.id
+               for n in ast.walk(render) if isinstance(n,ast.Call) and isinstance(n.func,(ast.Attribute,ast.Name))}
+        self.assertNotIn("radio",calls)
+        self.assertNotIn("file_uploader",calls)
+        self.assertNotIn("link_button",calls)
+        self.assertNotIn("scan_on_demand",calls)
+        self.assertNotIn("load_instrument_master",calls)
+        self.assertNotIn("login_automatic",calls)
+        self.assertNotIn("download_bhavcopy",calls)
+        self.assertIn("render_quick_trade_check",calls)
+        for e in ["Demand Defence","Supply Defence"]:
+            self.assertIn("structural zone invalidation",_directional_sl_instruction(e))
+        for e in ["Demand RUN","Supply RUN","BUY","BUY+","SELL","SELL+"]:
+            self.assertIn("AURORA SL",_directional_sl_instruction(e))
     def test_no_scan_policy_requires_current_approved_clause(self):
         class MockPolicy:
             def __init__(self,clause):self.clause=clause
