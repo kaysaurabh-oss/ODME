@@ -14,6 +14,7 @@ import logging
 import math
 import re
 from zipfile import ZipFile
+from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -30,6 +31,9 @@ LOG = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 MCX_URL = "https://www.mcxindia.com/market-data/bhavcopy"
 MAX_BYTES = 40 * 1024 * 1024
+SAMCO_PAGE = "https://www.samco.in/bhavcopy-nse-bse-mcx"
+SAMCO_FORM = "https://www.samco.in/bse_nse_mcx/getBhavcopy"
+SAMCO_SOURCE = "Samco public archive (exchange EOD replica)"
 NSE_ARCHIVES = ("https://archives.nseindia.com", "https://nsearchives.nseindia.com")
 
 
@@ -177,6 +181,133 @@ def parse_mcx(frame, day):
     return x[["root","expiry","type","side","strike","ltp","oi","lot","volume","report_token","price_basis"]]
 
 
+def _replica_identity(x):
+    if (x.root.isna().any() or x.root.str.strip().isin(["","NAN"]).any()
+            or x.expiry.isna().any() or not x.type.isin(["OPT","FUT"]).all()
+            or not x[x.type.eq("OPT")].side.isin(["CE","PE"]).all()
+            or not x[x.type.eq("FUT")].side.eq("").all()
+            or not np.isfinite(x.strike).all() or (x[x.type.eq("OPT")].strike<=0).any()
+            or not {"OPT","FUT"} <= set(x.type)):
+        raise DataUnavailable("Invalid archive contract identity or incomplete derivatives report.")
+    _unique(x, ["root","expiry","type","side","strike"])
+    x.attrs["anchor_source"] = SAMCO_SOURCE
+    return x
+
+
+def parse_samco_mcx(frame, day):
+    mapping = {"DATE":"Date","INSTRUMENTNAME":"Instrument Name","SYMBOL":"Symbol",
+        "EXPIRY_DATE":"Expiry Date","OPTIONTYPE":"Option Type","STRIKEPRICE":"Strike Price",
+        "CLOSE":"Close","VOLUME_IN_LOTS":"Volume(Lots)",
+        "VOLUME_IN_000_S":"Volume(In 000's)","OPEN_INTEREST_IN_LOTS":"Open Interest(Lots)"}
+    _require(frame, mapping)
+    if not _date_column(frame.DATE,"%d %b %Y").eq(day).all():
+        raise DataUnavailable("MCX archive trading date mismatch.")
+    expiry = pd.to_datetime(frame.EXPIRY_DATE,format="%d %b %Y",errors="coerce")
+    if expiry.isna().any() or not frame.INSTRUMENTNAME.isin(["FUTCOM","FUTIDX","OPTFUT","OPTIDX"]).all():
+        raise DataUnavailable("MCX archive expiry or instrument type invalid.")
+    x = frame.rename(columns=mapping).copy()
+    x["Expiry Date"] = expiry.dt.strftime("%d%b%Y").str.upper()
+    return _replica_identity(parse_mcx(x,day))
+
+
+def parse_samco_nse(frame, day):
+    _require(frame, ["INSTRUMENT","SYMBOL","EXPIRY_DT","EXPIRY_DT_FINAL","STRIKE_PR",
+                     "OPTION_TYP","CLOSE","OPEN_INT","CONTRACTS","TIMESTAMP"])
+    if not _date_column(frame.TIMESTAMP,"%d-%b-%Y").eq(day).all():
+        raise DataUnavailable("NSE archive trading date mismatch.")
+    x = pd.DataFrame()
+    x["root"] = frame.SYMBOL.astype(str).str.strip().str.upper()
+    x["expiry"] = _date_column(frame.EXPIRY_DT_FINAL,"%Y-%m-%d")
+    if not x.expiry.eq(_date_column(frame.EXPIRY_DT,"%d-%b-%Y")).all():
+        raise DataUnavailable("NSE archive expiry fields disagree.")
+    x["type"] = frame.INSTRUMENT.map({"OPTSTK":"OPT","OPTIDX":"OPT","FUTSTK":"FUT","FUTIDX":"FUT"})
+    x["side"] = frame.OPTION_TYP.fillna("").astype(str).str.strip().str.upper()
+    x["strike"] = _numbers(frame.STRIKE_PR).where(x.type.eq("OPT"),0)
+    x["ltp"] = _numbers(frame.CLOSE)
+    x["oi"] = _numbers(frame.OPEN_INT)
+    x["volume"] = _numbers(frame.CONTRACTS)  # lots; converted after exact Angel match
+    x["lot"] = np.nan  # historical lot is not furnished by this archive
+    x["report_token"] = ""  # archive provides contract identity, not exchange token
+    x["price_basis"] = "NSE EOD Close (not LastPric); trade volume in lots"
+    x = _replica_identity(x[["root","expiry","type","side","strike","ltp","oi","lot","volume","report_token","price_basis"]])
+    x.attrs["nse_replica"] = True
+    return x
+
+
+class _ArchiveLinks(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links, self.href, self.label = [], None, []
+    def handle_starttag(self,tag,attrs):
+        if tag=="a":
+            self.href = dict(attrs).get("href")
+            self.label=[]
+    def handle_data(self,value):
+        if self.href is not None:
+            self.label.append(value)
+    def handle_endtag(self,tag):
+        if tag=="a" and self.href is not None:
+            self.links.append((self.href,"".join(self.label).strip()))
+            self.href=None
+
+
+def _archive_link(body,filename):
+    def strings(value):
+        if isinstance(value,str):
+            yield value
+        elif isinstance(value,dict):
+            for v in value.values(): yield from strings(v)
+        elif isinstance(value,list):
+            for v in value: yield from strings(v)
+    try:
+        content=json.loads(body)
+    except (ValueError,TypeError):
+        content=body
+    matches=set()
+    for fragment in strings(content):
+        parser=_ArchiveLinks()
+        parser.feed(fragment)
+        for href,label in parser.links:
+            if label!=filename: continue
+            url=urljoin(SAMCO_PAGE,href)
+            p=urlsplit(url)
+            if (p.scheme=="https" and p.netloc in {"www.samco.in","samco.in"}
+                and re.fullmatch(r"/bse_nse_mcx/datacopy/[A-Za-z0-9_-]+={0,2}",p.path)
+                and not p.query and not p.fragment):
+                matches.add(url)
+    if len(matches)!=1:
+        raise DataUnavailable("Archive did not publish exactly one link for the required exchange/date.")
+    return matches.pop()
+
+
+def _download_replica(exchange,day):
+    market={"MCX":"MCX","NFO":"NSEFO"}[exchange]
+    filename=f"{day:%Y%m%d}_{market}.csv"
+    with requests.Session() as session:
+        _bounded(session.get(SAMCO_PAGE,timeout=(5,12)))
+        page=session.post(SAMCO_FORM,data={"start_date":day.isoformat(),"end_date":day.isoformat(),
+            "bhavcopy_data[]":market,"show_or_down":"show"},
+            headers={"Referer":SAMCO_PAGE,"X-Requested-With":"XMLHttpRequest"},timeout=(5,15))
+        body=_bounded(page).decode("utf-8",errors="replace")
+        url=_archive_link(body,filename)
+        response=session.get(url,timeout=(6,20),allow_redirects=False)
+        if response.is_redirect:
+            raise DataUnavailable("Archive download unexpectedly redirected.")
+        raw=_bounded(response)
+    frame=pd.read_csv(BytesIO(raw),low_memory=False)
+    return (parse_samco_mcx if exchange=="MCX" else parse_samco_nse)(frame,day)
+
+
+def _replica_or_unavailable(exchange,day,official_detail):
+    try:
+        return _download_replica(exchange,day)
+    except Exception as exc:
+        status=getattr(getattr(exc,"response",None),"status_code",None)
+        detail=f"HTTP {status}" if isinstance(status,int) else (str(exc) if isinstance(exc,DataUnavailable) else type(exc).__name__)
+        raise DataUnavailable(f"{official_detail} Archive fallback: {detail}. Upload the official dated CSV, or use Saved instruments.") from exc
+
+
+
 class _MetaParser(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -214,7 +345,7 @@ def download_bhavcopy(exchange, day):
                 return parse_nse(frame, day)
             except Exception:
                 continue
-        raise DataUnavailable("Official NSE F&O Bhavcopy unavailable for the expected previous weekday.")
+        return _replica_or_unavailable(exchange,day,f"Official NSE F&O Bhavcopy {day:%d %b %Y} unavailable.")
     if exchange == "MCX":
         stage = "exchange page"
         try:
@@ -262,7 +393,7 @@ def download_bhavcopy(exchange, day):
                 detail=str(exc)
             else:
                 detail=type(exc).__name__
-            raise DataUnavailable(f"Official MCX Bhavcopy {day:%d %b %Y} unavailable — {stage}: {detail}. Upload the official date-wise CSV in Bhavcopy recovery, or use Saved instruments.") from exc
+            return _replica_or_unavailable(exchange,day,f"Official MCX Bhavcopy {day:%d %b %Y} unavailable — {stage}: {detail}.")
     raise DataUnavailable("No supported exchange Bhavcopy adapter.")
 
 
@@ -374,7 +505,16 @@ def anchor_from_report(report, contracts):
     f=root[root.type.eq("FUT") & root.expiry.eq(fe)]
     if len(f)!=1 or opts.empty:
         raise DataUnavailable("Matching exchange-listed expiry/future absent from prior report.")
-    if contracts.exchange=="NFO":
+    replica_nse=contracts.exchange=="NFO" and report.attrs.get("nse_replica") is True
+    if replica_nse:
+        # Exact identity replaces the absent historical exchange token; live quote
+        # token/identity is independently verified downstream. Check lot consistency
+        # without claiming an independently published historical lot.
+        lot=_num(contracts.future.lotsize,positive=True)
+        oi=_num(f.iloc[0].oi)
+        if not np.isclose(oi/lot,round(oi/lot),rtol=0,atol=1e-7):
+            raise DataUnavailable("NSE archive futures OI inconsistent with current Angel lot.")
+    if contracts.exchange=="NFO" and not replica_nse:
         if str(f.iloc[0].report_token)!=str(contracts.future.token):
             raise DataUnavailable("NSE futures token disagrees with Angel master.")
         if not np.isclose(_num(f.iloc[0].lot,positive=True),_num(contracts.future.lotsize,positive=True),rtol=1e-6,atol=1e-8):
@@ -394,9 +534,21 @@ def anchor_from_report(report, contracts):
     joined=opts.merge(contracts.options[["key","side","token","lotsize"]],on=["key","side"],how="left",validate="one_to_one",indicator=True)
     if not joined._merge.eq("both").all():
         raise DataUnavailable("Exchange anchor contracts not all matched to current Angel master.")
-    if not np.isclose(_numbers(joined.lotsize),joined.lot,rtol=1e-6,atol=1e-8).all():
+    if report.attrs.get("anchor_source")==SAMCO_SOURCE:
+        if len(joined)<0.95*len(contracts.options) or set(joined.side)!={"CE","PE"}:
+            raise DataUnavailable("Archive option coverage is incomplete against the current master.")
+    if replica_nse:
+        lot=_numbers(joined.lotsize)
+        if not np.isfinite(lot).all() or (lot<=0).any():
+            raise DataUnavailable("Invalid current NSE contract lot size.")
+        units=joined.oi / lot
+        if not np.isclose(units,np.round(units),rtol=0,atol=1e-7).all():
+            raise DataUnavailable("NSE archive option OI inconsistent with current Angel lot.")
+        joined["lot"]=lot
+        joined["volume"]=joined.volume*lot
+    elif not np.isclose(_numbers(joined.lotsize),joined.lot,rtol=1e-6,atol=1e-8).all():
         raise DataUnavailable("Angel and exchange contract multiplier mismatch.")
-    if contracts.exchange=="NFO" and not joined.report_token.astype(str).eq(joined.token.astype(str)).all():
+    if contracts.exchange=="NFO" and not replica_nse and not joined.report_token.astype(str).eq(joined.token.astype(str)).all():
         raise DataUnavailable("NSE listed exchange token disagrees with Angel master.")
     if not np.isfinite(joined[["oi","volume","ltp"]]).all().all() or (joined[["oi","volume","ltp"]]<0).any().any():
         raise DataUnavailable("Anchor contains unavailable market fields.")
@@ -490,7 +642,8 @@ def scan_on_demand(raw, angel, master, *, now=None, report_loader=download_bhavc
     meta={"instrument":contracts.instrument,"expiry":e,"ts":ts,
           "exchange":contracts.exchange,"snapshot_id":"on-demand:"+ts,
           "notes":f"contracts={len(chain)}; unfetched=0; anchor={day.isoformat()}; future={contracts.future.symbol}",
-          "anchor_date":day.isoformat(),"future_symbol":str(contracts.future.symbol),
+          "anchor_date":day.isoformat(),"anchor_source":report.attrs.get("anchor_source","Automatic official exchange Bhavcopy"),
+          "anchor_price_basis":str(report.price_basis.iloc[0]),"future_symbol":str(contracts.future.symbol),
           "future_expiry":contracts.future_expiry.isoformat(),"feed_time":feed.isoformat()}
     return {"result":result,"meta":meta,"usable":int((chain.oi>0).sum()),"contracts":len(chain),
             "future_ltp":spot,"saved":False,"on_demand":True,"anchor":anchor,
