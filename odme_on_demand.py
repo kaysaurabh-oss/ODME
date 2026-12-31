@@ -355,9 +355,7 @@ def download_bhavcopy(exchange, day):
     raise DataUnavailable("No supported exchange Bhavcopy adapter.")
 
 
-def uploaded_bhavcopy(raw, exchange, day):
-    # Manual recovery only: same schema/date/identity gates as automatic retrieval.
-    # Raw uploaded exchange reports are not persisted.
+def _uploaded_frame(raw):
     if len(raw)>MAX_BYTES:
         raise DataUnavailable("Uploaded exchange report exceeds safe size.")
     try:
@@ -367,16 +365,50 @@ def uploaded_bhavcopy(raw, exchange, day):
                 if len(members)!=1 or members[0].file_size>MAX_BYTES:
                     raise DataUnavailable("Upload must contain exactly one bounded CSV.")
                 raw=archive.read(members[0])
-        frame=pd.read_csv(BytesIO(raw),low_memory=False)
-        if exchange=="NFO":
-            return parse_nse(frame,day)
-        if exchange=="MCX":
-            return parse_mcx(frame,day)
-        raise DataUnavailable("Unsupported exchange report.")
+        return pd.read_csv(BytesIO(raw),low_memory=False)
     except DataUnavailable:
         raise
     except Exception as exc:
-        raise DataUnavailable("Uploaded Bhavcopy cannot be validated.") from exc
+        raise DataUnavailable("Uploaded Bhavcopy cannot be read as CSV or ZIP.") from exc
+
+
+def inspect_nse_upload(raw, latest_day):
+    """Validate source/schema/date before any market request; older is not live clearance."""
+    frame=_uploaded_frame(raw)
+    if {"TradDt","Src","Sgmt"} <= set(frame.columns):
+        dates=_date_column(frame.TradDt,"%Y-%m-%d")
+        parser=parse_nse
+        source="User-uploaded official NSE Bhavcopy"
+    elif {"TIMESTAMP","INSTRUMENT","EXPIRY_DT_FINAL"} <= set(frame.columns):
+        dates=_date_column(frame.TIMESTAMP,"%d-%b-%Y")
+        parser=parse_samco_nse
+        source="User-uploaded Samco NSE EOD replica"
+    else:
+        raise DataUnavailable("Not a supported NSE F&O Bhavcopy. Download the NSE file using the link.")
+    if frame.empty or dates.isna().any() or dates.nunique()!=1:
+        raise DataUnavailable("Report must contain exactly one valid trading date.")
+    day=dates.iloc[0]
+    if day>latest_day:
+        raise DataUnavailable(f"Report date {day:%d %b %Y} is later than required historical session {latest_day:%d %b %Y}.")
+    report=parser(frame,day)
+    if report.empty or report.expiry.isna().any() or not {"OPT","FUT"}<=set(report.type):
+        raise DataUnavailable("NSE F&O report is incomplete.")
+    _unique(report,["root","expiry","type","side","strike"])
+    report.attrs["anchor_source"]=source
+    report.attrs["anchor_date"]=day.isoformat()
+    return day,report
+
+
+def uploaded_bhavcopy(raw, exchange, day):
+    # Legacy exact-date recovery adapter; retained for existing tests/workflows.
+    if exchange=="NFO":
+        actual,report=inspect_nse_upload(raw,day)
+        if actual!=day:raise DataUnavailable("NSE report is older than the required date.")
+        return report
+    if exchange=="MCX":
+        return parse_mcx(_uploaded_frame(raw),day)
+    raise DataUnavailable("Unsupported exchange report.")
+
 
 
 def _active(expiry, now, exchange):
@@ -492,7 +524,7 @@ def anchor_from_report(report, contracts):
     joined=opts.merge(contracts.options[["key","side","token","lotsize"]],on=["key","side"],how="left",validate="one_to_one",indicator=True)
     if not joined._merge.eq("both").all():
         raise DataUnavailable("Exchange anchor contracts not all matched to current Angel master.")
-    if report.attrs.get("anchor_source")==SAMCO_SOURCE:
+    if report.attrs.get("anchor_source")==SAMCO_SOURCE or replica_nse:
         if len(joined)<0.95*len(contracts.options) or set(joined.side)!={"CE","PE"}:
             raise DataUnavailable("Archive option coverage is incomplete against the current master.")
     if replica_nse:
