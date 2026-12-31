@@ -245,7 +245,7 @@ class AngelConnector:
 
         # NSE FO index/equity options are generally 100x in Angel master.
         if exch == "NFO":
-            return strike / 100.0 if strike >= 100000 else strike
+            return strike / 100.0
 
         # Conservative fallback for very large raw strikes.
         if strike >= 100000:
@@ -346,8 +346,22 @@ class AngelConnector:
                     raise AngelSessionError(f"Angel session/API rejected market-data request. Login again with fresh TOTP. Details: {msg}")
                 raise AngelDataError(f"Angel market data failed for {exchange}: {msg}")
             data = response.get("data", {}) or {}
-            all_fetched.extend(data.get("fetched", []) or [])
-            all_unfetched.extend(data.get("unfetched", []) or [])
+            fetched = data.get("fetched", []) or []
+            reported = data.get("unfetched", []) or []
+            returned = [str(row.get("symbolToken", "")) for row in fetched]
+            expected = set(chunk)
+            if len(set(returned)) != len(returned) or not set(returned) <= expected:
+                raise AngelDataError("Angel returned duplicate or unexpected quote tokens.")
+            if any(str(row.get("exchange", exchange)).upper() != exchange.upper() for row in fetched):
+                raise AngelDataError("Angel returned a quote from a different exchange.")
+            all_fetched.extend(fetched)
+            missing = expected - set(returned)
+            reported_tokens = {str(row.get("symbolToken", row.get("token", ""))) for row in reported if isinstance(row, dict)}
+            unresolved = missing | reported_tokens
+            unresolved.discard("")
+            all_unfetched.extend({"symbolToken": token} for token in sorted(unresolved))
+            if reported and len(reported_tokens - {""}) != len(reported):
+                all_unfetched.append({"symbolToken": "", "reason": "unidentified reported omission"})
             time.sleep(0.15)
         return {"fetched": all_fetched, "unfetched": all_unfetched}
 
