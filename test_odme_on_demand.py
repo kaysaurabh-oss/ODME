@@ -20,10 +20,10 @@ except ImportError:
     sys.modules["requests"]=types.SimpleNamespace()
 from odme_on_demand import (resolve_monthly, parse_nse, parse_mcx, anchor_from_report,
     fetch_verified_live, prior_weekday, DataUnavailable, NoOptions,
-    parse_samco_mcx, parse_samco_nse, _archive_url, SAMCO_SOURCE)
+    parse_samco_mcx, parse_samco_nse, _archive_url, SAMCO_SOURCE, inspect_nse_upload, uploaded_bhavcopy)
 from odme_identity import strike_key, exact_key_map
 from odme_engine import analyze_odme
-from quick_trade_check import (_new_state,_select,_answer,_gate,_rr_state,_journal_row,_payload,manual_policy_gate,CHECKLIST_RULEBOOK_VERSION)
+from quick_trade_check import (_new_state,_select,_answer,_gate,_rr_state,_journal_row,_payload,manual_policy_gate,CHECKLIST_RULEBOOK_VERSION,NO_SCAN_RULE,_fresh)
 
 NOW=datetime(2026,12,31,8,0,tzinfo=timezone.utc)
 DAY=date(2026,12,30)
@@ -164,6 +164,48 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(ok);self.assertIn("MANUAL_TRADING_20261229_V2_DRAFT",why)
         self.assertFalse(manual_policy_gate(store(None))[0])
         self.assertFalse(manual_policy_gate(object())[0])
+    def test_no_odme_check_has_no_scan_or_option_route(self):
+        scan=_payload("BTCUSD","",{"odme_status":"ODME_NOT_REQUESTED","meta":{"ts":datetime.now(timezone.utc).isoformat()},"result":{"assessment":{}}},source="directional")
+        self.assertEqual(scan["scanTime"],"")
+        self.assertTrue(_fresh(scan))
+        self.assertTrue(_gate(scan,"BUY")[0])
+        state=_new_state()
+        _select(state,scan,"type","Trend")
+        _select(state,scan,"event","BUY")
+        _answer(state,"battlefield","yes")
+        _answer(state,"aurora","yes")
+        self.assertEqual(state["step"],"rr")
+        self.assertEqual(state["entry"],"")
+        row=_journal_row(scan,request(scan,"BUY",aurora="yes",entry="100",target="120",sl="90"))
+        self.assertEqual(row[4],"Cash / Futures LONG")
+        self.assertEqual(row[7],"")
+        self.assertIn("ODME_NOT_REQUESTED",row[23])
+        scan["down"]="HIGH"
+        self.assertFalse(_gate(scan,"BUY")[0])
+    def test_no_scan_policy_requires_current_approved_clause(self):
+        class MockPolicy:
+            def __init__(self,clause):self.clause=clause
+            def get(self,range_name):
+                if range_name=="A57:K57":
+                    return [["M_QTC_UNIVERSAL"]+[""]*4+[self.clause]+[""]*3+["APPROVED",CHECKLIST_RULEBOOK_VERSION]]
+                return [["Rule ID"]+[""]*9+["RULEBOOK_VERSION"],["M_VERSION"]+[""]*9+[CHECKLIST_RULEBOOK_VERSION]]
+        def store(clause):
+            return types.SimpleNamespace(sheet=types.SimpleNamespace(worksheet=lambda name:MockPolicy(clause)))
+        self.assertTrue(manual_policy_gate(store(NO_SCAN_RULE),require_no_scan=True)[0])
+        self.assertFalse(manual_policy_gate(store("old policy"),require_no_scan=True)[0])
+        self.assertTrue(manual_policy_gate(store("old policy"))[0])
+    def test_nse_upload_actual_dates_and_sources(self):
+        for env in ["ODME_NSE_FIXTURE","ODME_SAMCO_NSE_FIXTURE"]:
+            path=os.getenv(env)
+            if not path:self.skipTest("Set official and archive NSE fixtures")
+            raw=Path(path).read_bytes()
+            actual,report=inspect_nse_upload(raw,DAY)
+            self.assertEqual(actual,DAY)
+            self.assertTrue(report.attrs["anchor_source"].startswith("User-uploaded"))
+            self.assertEqual(inspect_nse_upload(raw,date(2026,12,31))[0],DAY)
+            with self.assertRaises(DataUnavailable):inspect_nse_upload(raw,date(2026,12,29))
+            with self.assertRaises(DataUnavailable):uploaded_bhavcopy(raw,"NFO",date(2026,12,31))
+        with self.assertRaises(DataUnavailable):inspect_nse_upload(b"bad,header\n1,2",DAY)
     def test_archive_urls_match_published_links(self):
         base="https://www.samco.in/bse_nse_mcx/datacopy/"
         self.assertEqual(_archive_url("MCX",DAY),base+"L3Zhci93d3cvaHRtbC9zYW1jby9wdWJsaWNfaHRtbC9Eb3dubG9hZHMvYmhhdmNvcHlfZGF0YS8yMDI2LTEyLTMwLzIwMjYxMjMwX01DWC5jc3Y")
