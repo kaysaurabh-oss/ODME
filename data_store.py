@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from odme_identity import strike_key, exact_key_map
 import uuid
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -154,12 +155,12 @@ def _anchor_state_signature(row: Dict[str, Any]) -> str:
         "hvn": _json_loads(row.get("hvn"), []),
         "lvn": _json_loads(row.get("lvn"), []),
     }
-    keys = _json_loads(row.get("key_strikes_json"), {})
+    keys = exact_key_map(_json_loads(row.get("key_strikes_json"), {}))
     selected = {}
     for level in [base["poc"], base["val"], base["vah"], base["ce_wall"], base["pe_wall"], base["safer_ce"], base["safer_pe"]]:
         if not level:
             continue
-        k = str(int(round(float(level))))
+        k = strike_key(level)
         if isinstance(keys, dict) and k in keys:
             selected[k] = keys.get(k)
     base["key_levels"] = selected
