@@ -164,14 +164,34 @@ def _journal_row(scan, request):
     ]
 
 
+def manual_policy_gate(store):
+    """Read the active version from the configured workbook, never a staged tab."""
+    if not hasattr(store,"sheet"):
+        return False,"Google Sheets storage is not configured."
+    try:
+        policy=store.sheet.worksheet("MANUAL_TRADING_RULES")
+        rows=policy.get("A1:L2")
+        if len(rows)!=2 or len(rows[0])<11 or len(rows[1])<11:
+            return False,"Active manual rulebook header or version row is missing."
+        if str(rows[0][0]).strip()!="Rule ID" or str(rows[0][10]).strip()!="RULEBOOK_VERSION" or str(rows[1][0]).strip()!="M_VERSION":
+            return False,"Active manual rulebook schema or version row does not match."
+        actual=str(rows[1][10]).strip()
+        if actual!=CHECKLIST_RULEBOOK_VERSION:
+            display=actual if re.fullmatch(r"MANUAL_TRADING_[A-Za-z0-9_]{1,80}",actual) else "missing/invalid"
+            return False,f"Version mismatch: app expects {CHECKLIST_RULEBOOK_VERSION}; active Sheet returned {display}."
+        return True,""
+    except Exception:
+        return False,"Current manual rulebook could not be read."
+
+
 def _append_trade(row, store):
     """Append RAW, verify schema, and reconcile an ambiguous retry by its unique ID."""
     if not hasattr(store, "sheet"):
         raise RuntimeError("Google Sheets storage is not configured.")
     with _WRITE_LOCK:
-        policy = store.sheet.worksheet("MANUAL_TRADING_RULES")
-        if policy.acell("K2").value != CHECKLIST_RULEBOOK_VERSION:
-            raise RuntimeError("Checklist version differs from current manual rulebook.")
+        valid,reason=manual_policy_gate(store)
+        if not valid:
+            raise RuntimeError(reason)
         ws = store.sheet.worksheet(JOURNAL_TAB)
         if ws.row_values(1) != JOURNAL_COLUMNS:
             raise RuntimeError("Trade journal header does not match the expected schema.")
