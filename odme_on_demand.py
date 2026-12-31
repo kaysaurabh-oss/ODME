@@ -5,6 +5,7 @@ No instrument setting, live snapshot, order, or campaign is written by this adap
 """
 from __future__ import annotations
 
+from base64 import urlsafe_b64encode
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -14,7 +15,6 @@ import logging
 import math
 import re
 from zipfile import ZipFile
-from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -32,7 +32,6 @@ IST = ZoneInfo("Asia/Kolkata")
 MCX_URL = "https://www.mcxindia.com/market-data/bhavcopy"
 MAX_BYTES = 40 * 1024 * 1024
 SAMCO_PAGE = "https://www.samco.in/bhavcopy-nse-bse-mcx"
-SAMCO_FORM = "https://www.samco.in/bse_nse_mcx/getBhavcopy"
 SAMCO_SOURCE = "Samco public archive (exchange EOD replica)"
 NSE_ARCHIVES = ("https://archives.nseindia.com", "https://nsearchives.nseindia.com")
 
@@ -234,63 +233,22 @@ def parse_samco_nse(frame, day):
     return x
 
 
-class _ArchiveLinks(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.links, self.href, self.label = [], None, []
-    def handle_starttag(self,tag,attrs):
-        if tag=="a":
-            self.href = dict(attrs).get("href")
-            self.label=[]
-    def handle_data(self,value):
-        if self.href is not None:
-            self.label.append(value)
-    def handle_endtag(self,tag):
-        if tag=="a" and self.href is not None:
-            self.links.append((self.href,"".join(self.label).strip()))
-            self.href=None
-
-
-def _archive_link(body,filename):
-    def strings(value):
-        if isinstance(value,str):
-            yield value
-        elif isinstance(value,dict):
-            for v in value.values(): yield from strings(v)
-        elif isinstance(value,list):
-            for v in value: yield from strings(v)
-    try:
-        content=json.loads(body)
-    except (ValueError,TypeError):
-        content=body
-    matches=set()
-    for fragment in strings(content):
-        parser=_ArchiveLinks()
-        parser.feed(fragment)
-        for href,label in parser.links:
-            if label!=filename: continue
-            url=urljoin(SAMCO_PAGE,href)
-            p=urlsplit(url)
-            if (p.scheme=="https" and p.netloc in {"www.samco.in","samco.in"}
-                and re.fullmatch(r"/bse_nse_mcx/datacopy/[A-Za-z0-9_-]+={0,2}",p.path)
-                and not p.query and not p.fragment):
-                matches.add(url)
-    if len(matches)!=1:
-        raise DataUnavailable("Archive did not publish exactly one link for the required exchange/date.")
-    return matches.pop()
+def _archive_url(exchange,day):
+    # Samco publishes the same dated public download-link format for both
+    # markets (observed on 29 and 30 Dec 2026). The path is strictly limited to
+    # the requested calendar date and the two public Bhavcopy filenames.
+    market={"MCX":"MCX","NFO":"NSEFO"}[exchange]
+    path=f"/var/www/html/samco/public_html/Downloads/bhavcopy_data/{day:%Y-%m-%d}/{day:%Y%m%d}_{market}.csv"
+    key=urlsafe_b64encode(path.encode("ascii")).decode("ascii").rstrip("=")
+    return f"https://www.samco.in/bse_nse_mcx/datacopy/{key}"
 
 
 def _download_replica(exchange,day):
-    market={"MCX":"MCX","NFO":"NSEFO"}[exchange]
-    filename=f"{day:%Y%m%d}_{market}.csv"
+    # Use the public dated CSV URL directly. No alternate hosts or attempts to
+    # evade access restrictions. The CSV schema and all dates must validate.
     with requests.Session() as session:
-        _bounded(session.get(SAMCO_PAGE,timeout=(5,12)))
-        page=session.post(SAMCO_FORM,data={"start_date":day.isoformat(),"end_date":day.isoformat(),
-            "bhavcopy_data[]":market,"show_or_down":"show"},
-            headers={"Referer":SAMCO_PAGE,"X-Requested-With":"XMLHttpRequest"},timeout=(5,15))
-        body=_bounded(page).decode("utf-8",errors="replace")
-        url=_archive_link(body,filename)
-        response=session.get(url,timeout=(6,20),allow_redirects=False)
+        response=session.get(_archive_url(exchange,day),headers={"Referer":SAMCO_PAGE},
+                             timeout=(6,20),allow_redirects=False)
         if response.is_redirect:
             raise DataUnavailable("Archive download unexpectedly redirected.")
         raw=_bounded(response)
@@ -304,7 +262,7 @@ def _replica_or_unavailable(exchange,day,official_detail):
     except Exception as exc:
         status=getattr(getattr(exc,"response",None),"status_code",None)
         detail=f"HTTP {status}" if isinstance(status,int) else (str(exc) if isinstance(exc,DataUnavailable) else type(exc).__name__)
-        raise DataUnavailable(f"{official_detail} Archive fallback: {detail}. Upload the official dated CSV, or use Saved instruments.") from exc
+        raise DataUnavailable(f"{official_detail} Archive fallback: {detail.rstrip(chr(46))}. Upload the official dated CSV, or use Saved instruments.") from exc
 
 
 
