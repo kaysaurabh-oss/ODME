@@ -131,16 +131,29 @@ def parse_nse(frame, day):
 
 
 def parse_mcx(frame, day):
-    # Accept the official date-wise CSV or documented JSON field names.
+    # CSV dates are displayed as "30 Dec 2026"; the date-wise JSON also
+    # carries DateDisplay and its US-formatted machine Date (MM/DD/YYYY).
+    # Parse these explicitly, rather than interpreting a January date as July.
+    json_date = "DateDisplay" in frame.columns or "InstrumentName" in frame.columns
     x = frame.rename(columns={"InstrumentName":"Instrument Name","ExpiryDate":"Expiry Date",
         "OptionType":"Option Type","StrikePrice":"Strike Price","Volume":"Volume(Lots)",
         "VolumeInThousands":"Volume(In 000's)","OpenInterest":"Open Interest(Lots)",
         "TradeDate":"Date","TradingDate":"Date"}).copy()
     _require(x, ["Date","Instrument Name","Symbol","Expiry Date","Option Type","Strike Price","Close","Volume(Lots)","Volume(In 000's)","Open Interest(Lots)"])
     dates = x.Date.astype(str).str.strip()
-    parsed = pd.to_datetime(dates, format="mixed", dayfirst=True, errors="coerce").dt.date
+    if json_date:
+        parsed = pd.to_datetime(dates, format="%m/%d/%Y", errors="coerce").dt.date
+        # ISO and unambiguous named-month dates are also acceptable.
+        for fmt in ("%Y-%m-%d", "%d %b %Y", "%d %B %Y"):
+            parsed = parsed.fillna(pd.to_datetime(dates,format=fmt,errors="coerce").dt.date)
+    else:
+        parsed = pd.to_datetime(dates, format="mixed", dayfirst=True, errors="coerce").dt.date
     if not parsed.eq(day).all():
         raise DataUnavailable("MCX report date is missing or does not match.")
+    if "DateDisplay" in x.columns:
+        shown = pd.to_datetime(x.DateDisplay.astype(str).str.strip(),format="mixed",dayfirst=True,errors="coerce").dt.date
+        if not shown.eq(day).all():
+            raise DataUnavailable("MCX report display date disagrees with the requested session.")
     x["root"] = x.Symbol.astype(str).str.strip().str.upper()
     x["expiry"] = _date_column(x["Expiry Date"], "%d%b%Y")
     x["type"] = x["Instrument Name"].astype(str).str.strip().map({"FUTCOM":"FUT","FUTIDX":"FUT","OPTFUT":"OPT","OPTIDX":"OPT"})
@@ -203,22 +216,27 @@ def download_bhavcopy(exchange, day):
                 continue
         raise DataUnavailable("Official NSE F&O Bhavcopy unavailable for the expected previous weekday.")
     if exchange == "MCX":
+        stage = "exchange page"
         try:
             with requests.Session() as session:
                 page = session.get(MCX_URL, headers=headers, timeout=(6,18))
                 _bounded(page)
+                stage = "request verification token"
                 parser = _MetaParser()
                 parser.feed(page.text)
                 token_parser = _MetaParser()
                 token_parser.feed(parser.meta)
                 if not token_parser.value:
                     raise DataUnavailable("MCX report token unavailable.")
+                stage = "date-wise report request"
                 response = session.get(MCX_URL+"/GetDateWiseBhavCopy",
                     params={"InstrumentName":"ALL","fromDate":day.strftime("%d/%m/%Y")},
                     headers={**headers,"Referer":MCX_URL,"Accept":"application/json",
-                             "X-Requested-With":"XMLHttpRequest","__requestverificationtoken":token_parser.value},
+                             "Content-Type":"application/json","X-Requested-With":"XMLHttpRequest",
+                             "__requestverificationtoken":token_parser.value},
                     timeout=(6,20))
                 _bounded(response)
+                stage = "report JSON"
                 data = response.json()
                 if isinstance(data, dict) and "d" in data:
                     data = data["d"]
@@ -233,9 +251,18 @@ def download_bhavcopy(exchange, day):
                     records = data
                 if not isinstance(records,list):
                     raise DataUnavailable("MCX report records missing.")
+                stage = "report schema/date validation"
                 return parse_mcx(pd.DataFrame(records), day)
         except Exception as exc:
-            raise DataUnavailable("Official MCX date-wise Bhavcopy unavailable or unverified.") from exc
+            # No tokens, response bodies, or session details in user-facing errors.
+            status = getattr(getattr(exc,"response",None),"status_code",None)
+            if isinstance(status,int):
+                detail=f"HTTP {status}"
+            elif isinstance(exc,DataUnavailable):
+                detail=str(exc)
+            else:
+                detail=type(exc).__name__
+            raise DataUnavailable(f"Official MCX Bhavcopy {day:%d %b %Y} unavailable — {stage}: {detail}. Upload the official date-wise CSV in Bhavcopy recovery, or use Saved instruments.") from exc
     raise DataUnavailable("No supported exchange Bhavcopy adapter.")
 
 
