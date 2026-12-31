@@ -5908,7 +5908,7 @@ def _render_odme_scan_summary(instrument: str, expiry: str, outcome: Dict[str, A
         st.caption("Quick Trade Check unavailable; use the manual rulebook.")
 
 
-def _quick_check_release_gate():
+def _quick_check_release_gate(require_no_scan=False):
     # Streamlit may rerun app.py before imported modules restart after deploy.
     # Fail closed with a precise reason rather than allowing a stale module.
     import quick_trade_check as quick
@@ -5917,7 +5917,7 @@ def _quick_check_release_gate():
         st.caption("Quick Trade Check unavailable: app modules are not synchronized with V3. Restart the Streamlit app.")
         return False
     try:
-        valid,reason=quick.manual_policy_gate(get_store())
+        valid,reason=quick.manual_policy_gate(get_store(),require_no_scan=True) if require_no_scan else quick.manual_policy_gate(get_store())
     except Exception:
         valid,reason=False,"Current manual rulebook could not be read."
     if not valid:
@@ -5966,43 +5966,97 @@ def _on_demand_fallback(symbol, mode, reason):
 
 def _render_on_demand():
     from odme_on_demand import (requested_instrument, scan_on_demand, NoOptions,
-                                DataUnavailable, resolve_monthly, uploaded_bhavcopy, download_bhavcopy)
+        DataUnavailable, resolve_monthly, inspect_nse_upload, download_bhavcopy,
+        prior_weekday, IST, _archive_url)
     from quick_trade_check import render_quick_trade_check
-    raw = st.text_input("Instrument",placeholder="e.g. NIFTY, RELIANCE, NATURALGAS, BTCUSD",
+    route = st.radio("ODME required?", ["Yes — NSE F&O", "No — directional only"],
+                     index=None,horizontal=True,key="odme_on_demand_route",
+                     on_change=lambda: st.session_state.pop("odme_directional_packet",None))
+    if route is None:
+        st.caption("MCX: use Saved instruments.")
+        return
+    raw = st.text_input("Instrument",placeholder="e.g. NIFTY, RELIANCE, BTCUSD",
                         key="odme_on_demand_symbol")
-    with st.expander("Bhavcopy recovery (optional)",expanded=False):
-        uploads=st.file_uploader("Official previous-session Bhavcopy CSV or ZIP",type=["csv","zip"],
-                                accept_multiple_files=True,key="odme_on_demand_bhavcopy")
-        st.caption("Automatic exchange download with validated archive fallback. If both fail, upload the dated NSE and/or MCX report once for this browser session; switch instruments freely.")
-    if st.button("Scan now", key="odme_on_demand_scan",type="primary",use_container_width=True,disabled=not bool(raw.strip())):
-        st.session_state["odme_on_demand_packet"]=None
+    exchange=symbol=""
+    if raw.strip():
         try:
             exchange,symbol=requested_instrument(raw)
         except ValueError as exc:
             st.error(str(exc))
             return
-        # Market data can be verified on a preview even before the version is
-        # activated. The qualification checklist itself is gated at render.
-        with st.spinner("Discovering monthly contract and verifying exchange anchor + Angel quotes..."):
+    if exchange=="MCX":
+        st.info("MCX uses Saved instruments.")
+        return
+    if route=="No — directional only":
+        if not symbol:
+            return
+        # User-declared branch, not a verified absence of listed options.
+        # It needs no exchange, Angel, master, or Bhavcopy calls.
+        packet=st.session_state.get("odme_directional_packet")
+        restart=st.button("Restart directional check",key="odme_directional_restart")
+        if restart or not isinstance(packet,dict) or packet.get("input")!=raw.strip().upper():
+            outcome=_on_demand_fallback(symbol,"ODME_NOT_REQUESTED","Non-ODME selected. Current chart and exposure must be checked manually.")
+            packet={"input":raw.strip().upper(),"outcome":outcome}
+            st.session_state["odme_directional_packet"]=packet
+        if _quick_check_release_gate(require_no_scan=True):
+            render_quick_trade_check(symbol,"",packet["outcome"],source="on_demand_directional")
+        return
+
+    day=prior_weekday(datetime.now(IST).date())
+    # Date-specific public link, with a simple earlier date selection for
+    # holidays/missing publication. No browser scraping or bulk historical requests.
+    st.caption("NSE F&O only. MCX: use Saved instruments.")
+    with st.expander("NSE Bhavcopy — optional daily upload",expanded=True):
+        st.caption(f"Expected comparison report: {day:%d %b %Y}. Automatic NSE retrieval is tried if no current report is uploaded.")
+        selected_day=st.date_input("Download date",value=day,max_value=day,key="odme_nse_download_date_"+day.isoformat())
+        st.link_button(f"Download NSE Bhavcopy — {selected_day:%d %b %Y}",_archive_url("NFO",selected_day),use_container_width=True)
+        upload=st.file_uploader("Select NSE Bhavcopy CSV or ZIP",type=["csv","zip"],key="odme_nse_bhavcopy")
+        if st.button("Validate & use NSE Bhavcopy",key="odme_nse_apply",disabled=upload is None,use_container_width=True):
             try:
-                # Run discovery before login when possible; no options never requires Angel quotes.
+                actual,report=inspect_nse_upload(upload.getvalue(),day)
+                previous=st.session_state.get("odme_nse_report")
+                if not isinstance(previous,dict) or actual>=previous["date"]:
+                    st.session_state["odme_nse_report"]={"date":actual,"report":report,"filename":upload.name}
+                    st.session_state["odme_on_demand_packet"]=None
+                    st.success(f"NSE Bhavcopy accepted: {actual:%d %b %Y} · {len(report):,} contracts. Reused for all NSE instruments in this browser session.")
+                else:
+                    st.info("A newer validated NSE file is already loaded; kept the newer report.")
+            except DataUnavailable as exc:
+                st.error("Upload rejected — "+str(exc))
+            except Exception:
+                st.error("Upload could not be read. Select the downloaded CSV or ZIP and retry.")
+        cached=st.session_state.get("odme_nse_report")
+        if isinstance(cached,dict):
+            if cached["date"]==day:
+                st.success(f"Ready: {cached['date']:%d %b %Y} · {cached['report'].attrs.get('anchor_source','NSE report')}")
+            elif cached["date"]<day:
+                st.warning(f"Loaded: {cached['date']:%d %b %Y} (older report). Directional only unless a current report is obtained automatically.")
+            else:
+                st.warning("Loaded report date is newer than the required session; it will not be used.")
+        st.caption("Files are retained in this browser session only. Contract/expiry checks and Angel freshness still apply at Scan now.")
+
+    if st.button("Scan now", key="odme_on_demand_scan",type="primary",use_container_width=True,disabled=not bool(symbol)):
+        st.session_state["odme_on_demand_packet"]=None
+        with st.spinner("Checking NSE monthly contract and live Angel data..."):
+            try:
                 master=AngelConnector.load_instrument_master()
-                resolve_monthly(master,raw)
+                contracts=resolve_monthly(master,raw)
+                if contracts.exchange!="NFO":
+                    st.info("MCX uses Saved instruments.")
+                    return
                 angel=AngelConnector(load_angel_credentials())
                 angel.login_automatic()
-                def load_report(ex,day):
-                    validated=[]
-                    for upload in uploads or []:
-                        try:
-                            validated.append(uploaded_bhavcopy(upload.getvalue(),ex,day))
-                        except DataUnavailable:
-                            continue  # the other exchange/date must not block this scan
-                    if len(validated)==1:
-                        validated[0].attrs["anchor_source"]="User-uploaded Bhavcopy (validated)"
-                        return validated[0]
-                    if len(validated)>1:
-                        raise DataUnavailable("More than one matching uploaded report. Keep only one official file per exchange/date.")
-                    return download_bhavcopy(ex,day)
+                def load_report(ex,required):
+                    if ex!="NFO":raise DataUnavailable("MCX uses Saved instruments.")
+                    saved=st.session_state.get("odme_nse_report")
+                    if isinstance(saved,dict) and saved["date"]==required:
+                        return saved["report"]
+                    try:
+                        return download_bhavcopy(ex,required)
+                    except DataUnavailable:
+                        if isinstance(saved,dict) and saved["date"]<required:
+                            raise DataUnavailable(f"Loaded NSE report {saved['date']:%d %b %Y} is older than {required:%d %b %Y}; directional only.")
+                        raise
                 outcome=scan_on_demand(raw,angel,master,report_loader=load_report)
                 if outcome["odme_status"]!="VERIFIED":
                     outcome["odme_reason"]="Independent expansion comparison unavailable. No option selling route."
