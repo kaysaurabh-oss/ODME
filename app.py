@@ -5880,7 +5880,7 @@ def _render_odme_scan_summary(instrument: str, expiry: str, outcome: Dict[str, A
         return
     if outcome.get("on_demand"):
         st.caption("On-demand: no instrument setting or ODME snapshot written.")
-        st.caption(f"Anchor: {meta.get('anchor_date')} ({meta.get('anchor_source','exchange')}) · Future: {meta.get('future_symbol')} · Feed: {meta.get('feed_time')}")
+        st.caption(f"Anchor: {meta.get('anchor_date')} ({meta.get('anchor_source','exchange')}) · {meta.get('anchor_price_basis','')} · Future: {meta.get('future_symbol')} · Feed: {meta.get('feed_time')}")
         st.caption(f"Contracts: {outcome.get('contracts')} · Usable OI: {outcome.get('usable')} · Unfetched: 0")
     elif outcome.get("saved") is False:
         st.caption("Market state unchanged; existing snapshot retained.")
@@ -5966,14 +5966,14 @@ def _on_demand_fallback(symbol, mode, reason):
 
 def _render_on_demand():
     from odme_on_demand import (requested_instrument, scan_on_demand, NoOptions,
-                                DataUnavailable, resolve_monthly, uploaded_bhavcopy)
+                                DataUnavailable, resolve_monthly, uploaded_bhavcopy, download_bhavcopy)
     from quick_trade_check import render_quick_trade_check
     raw = st.text_input("Instrument",placeholder="e.g. NIFTY, RELIANCE, NATURALGAS, BTCUSD",
                         key="odme_on_demand_symbol")
     with st.expander("Bhavcopy recovery (optional)",expanded=False):
-        upload=st.file_uploader("Official previous-session Bhavcopy CSV or ZIP",type=["csv","zip"],
-                                key="odme_on_demand_bhavcopy")
-        st.caption("Normally fetched automatically. If the exchange download is blocked, provide the exact expected report. Date, schema and contract match are still mandatory.")
+        uploads=st.file_uploader("Official previous-session Bhavcopy CSV or ZIP",type=["csv","zip"],
+                                accept_multiple_files=True,key="odme_on_demand_bhavcopy")
+        st.caption("Automatic exchange download with validated archive fallback. If both fail, upload the dated NSE and/or MCX report once for this browser session; switch instruments freely.")
     if st.button("Scan now", key="odme_on_demand_scan",type="primary",use_container_width=True,disabled=not bool(raw.strip())):
         st.session_state["odme_on_demand_packet"]=None
         try:
@@ -5990,12 +5990,20 @@ def _render_on_demand():
                 resolve_monthly(master,raw)
                 angel=AngelConnector(load_angel_credentials())
                 angel.login_automatic()
-                if upload is not None:
-                    outcome=scan_on_demand(raw,angel,master,report_loader=lambda ex,day:uploaded_bhavcopy(upload.getvalue(),ex,day))
-                    outcome["meta"]["anchor_source"]="User-uploaded Bhavcopy (validated)"
-                else:
-                    outcome=scan_on_demand(raw,angel,master)
-                    outcome["meta"]["anchor_source"]="Automatic official exchange Bhavcopy"
+                def load_report(ex,day):
+                    validated=[]
+                    for upload in uploads or []:
+                        try:
+                            validated.append(uploaded_bhavcopy(upload.getvalue(),ex,day))
+                        except DataUnavailable:
+                            continue  # the other exchange/date must not block this scan
+                    if len(validated)==1:
+                        validated[0].attrs["anchor_source"]="User-uploaded Bhavcopy (validated)"
+                        return validated[0]
+                    if len(validated)>1:
+                        raise DataUnavailable("More than one matching uploaded report. Keep only one official file per exchange/date.")
+                    return download_bhavcopy(ex,day)
+                outcome=scan_on_demand(raw,angel,master,report_loader=load_report)
                 if outcome["odme_status"]!="VERIFIED":
                     outcome["odme_reason"]="Independent expansion comparison unavailable. No option selling route."
             except NoOptions as exc:
