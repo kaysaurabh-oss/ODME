@@ -494,6 +494,22 @@ def _render_native(scan):
         elif step == "event":
             selector("Alert received", "event", EVENTS[state["type"]])
         elif step == "grade":
+            if scan.get("mode") == "ODME_NOT_REQUESTED":
+                st.markdown(
+                    "**Hold Grade reference — standalone EDGE (6 points)**\n\n"
+                    "| Factor | Points |\n"
+                    "|---|---|\n"
+                    "| Execution FP Bias | Strongly aligned = 2; aligned = 1; otherwise = 0 |\n"
+                    "| MyStructure Major Trend | Aligned = 1; otherwise = 0 |\n"
+                    "| Execution OF score | Demand ≥ +12 or Supply ≤ −12 = 1; otherwise = 0 |\n"
+                    "| Tested zone strength | Strong = 2; Moderate = 1; Weak = 0 |"
+                )
+                st.caption(
+                    "6 = VERY STRONG • 5 = STRONG • 4 = MODERATE • 0–3 = WEAK. "
+                    "Use the exact eligible tested zone (including battlefield zones). "
+                    "Missing required evidence = UNRESOLVED, not zero. "
+                    "EDGE Defence requires at least MODERATE."
+                )
             selector("Hold Grade", "grade", [*GRADES, "WEAK"])
         elif step == "battlefield":
             bullish = RULES[state["event"]][1]=="PE"
