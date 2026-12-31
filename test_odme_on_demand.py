@@ -20,7 +20,7 @@ except ImportError:
     sys.modules["requests"]=types.SimpleNamespace()
 from odme_on_demand import (resolve_monthly, parse_nse, parse_mcx, anchor_from_report,
     fetch_verified_live, prior_weekday, DataUnavailable, NoOptions,
-    parse_samco_mcx, parse_samco_nse, _archive_link, SAMCO_SOURCE)
+    parse_samco_mcx, parse_samco_nse, _archive_url, SAMCO_SOURCE)
 from odme_identity import strike_key, exact_key_map
 from odme_engine import analyze_odme
 from quick_trade_check import (_new_state,_select,_answer,_gate,_rr_state,_journal_row,_payload,manual_policy_gate,CHECKLIST_RULEBOOK_VERSION)
@@ -164,12 +164,13 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(ok);self.assertIn("MANUAL_TRADING_20261229_V2_DRAFT",why)
         self.assertFalse(manual_policy_gate(store(None))[0])
         self.assertFalse(manual_policy_gate(object())[0])
-    def test_archive_link_exact_date_and_host(self):
-        href="https://www.samco.in/bse_nse_mcx/datacopy/aGVsbG8"
-        self.assertEqual(_archive_link('<a href="'+href+'">20261230_MCX.csv</a>',"20261230_MCX.csv"),href)
-        for href_bad,label in [(href,"20261229_MCX.csv"),(href.replace("www.samco.in","elsewhere.test"),"20261230_MCX.csv")]:
-            with self.assertRaises(DataUnavailable):
-                _archive_link('<a href="'+href_bad+'">'+label+'</a>',"20261230_MCX.csv")
+    def test_archive_urls_match_published_links(self):
+        base="https://www.samco.in/bse_nse_mcx/datacopy/"
+        self.assertEqual(_archive_url("MCX",DAY),base+"L3Zhci93d3cvaHRtbC9zYW1jby9wdWJsaWNfaHRtbC9Eb3dubG9hZHMvYmhhdmNvcHlfZGF0YS8yMDI2LTEyLTMwLzIwMjYxMjMwX01DWC5jc3Y")
+        self.assertEqual(_archive_url("NFO",DAY),base+"L3Zhci93d3cvaHRtbC9zYW1jby9wdWJsaWNfaHRtbC9Eb3dubG9hZHMvYmhhdmNvcHlfZGF0YS8yMDI2LTEyLTMwLzIwMjYxMjMwX05TRUZPLmNzdg")
+        self.assertEqual(_archive_url("MCX",date(2026,12,29)),base+"L3Zhci93d3cvaHRtbC9zYW1jby9wdWJsaWNfaHRtbC9Eb3dubG9hZHMvYmhhdmNvcHlfZGF0YS8yMDI2LTEyLTI5LzIwMjYxMjI5X01DWC5jc3Y")
+        self.assertEqual(_archive_url("NFO",date(2026,12,29)),base+"L3Zhci93d3cvaHRtbC9zYW1jby9wdWJsaWNfaHRtbC9Eb3dubG9hZHMvYmhhdmNvcHlfZGF0YS8yMDI2LTEyLTI5LzIwMjYxMjI5X05TRUZPLmNzdg")
+        with self.assertRaises(KeyError):_archive_url("../../other",DAY)
     def test_actual_archive_replays(self):
         for exchange,official,broker,of,bf,roots in [
             ("MCX","ODME_MCX_FIXTURE","ODME_SAMCO_MCX_FIXTURE",parse_mcx,parse_samco_mcx,
