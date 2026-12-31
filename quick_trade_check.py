@@ -14,7 +14,7 @@ from odme_config import REFRESH_INTERVAL_SECONDS
 from odme_expansion import expansion_view
 
 JOURNAL_TAB = "MANUAL_TRADE_JOURNAL"
-CHECKLIST_RULEBOOK_VERSION = "MANUAL_TRADING_20261229_V2_DRAFT"
+CHECKLIST_RULEBOOK_VERSION = "MANUAL_TRADING_20270101_V3_DRAFT"
 JOURNAL_COLUMNS = [
     "record_id", "recorded_at_utc", "instrument", "alert", "proposed_action",
     "trade_thesis", "odme_expiry", "scan_timestamp_utc", "alert_type", "hold_grade",
@@ -55,6 +55,8 @@ def _payload(instrument, expiry, outcome, source="public"):
     return {
         "instrument": str(instrument), "expiry": str(expiry),
         "scanTime": str(meta.get("ts") or ""),
+        "mode": outcome.get("odme_status", "VERIFIED"),
+        "reason": str(outcome.get("odme_reason") or ""),
         "scanKey": hashlib.sha256(identity.encode()).hexdigest(),
         "maxAgeSeconds": int(REFRESH_INTERVAL_SECONDS),
         "up": bands["upside_expansion_band"], "down": bands["downside_expansion_band"],
@@ -105,43 +107,46 @@ def _journal_row(scan, request):
     if not isinstance(event, str) or event not in RULES:
         raise ValueError("Invalid alert.")
     alert_type, side, kind, structural = RULES[event]
-    if not {scan["up"], scan["down"]} <= VALID_BANDS or (scan["down"] if side == "PE" else scan["up"]) not in {"LOW", "WATCH"}:
+    if not _gate(scan, event)[0]:
         raise ValueError("Current adverse expansion gate has not passed.")
+    if request.get("battlefield") is not True:
+        raise ValueError("Correct battlefield side not confirmed.")
+    fallback = scan.get("mode") in {"NO_OPTIONS", "ODME_UNAVAILABLE"}
     grade = aurora = fp = add = rank = safer = entry = target = stop = rr = ""
-    is_option = True
+    is_option = not fallback
     if kind == "defence":
         grade = request.get("grade")
         if not isinstance(grade, str) or grade not in GRADES:
             raise ValueError("Hold grade does not qualify.")
-        rank = GRADES[grade]
+        if not fallback:
+            rank = GRADES[grade]
     elif kind == "run":
-        rank = 2
-    else:
-        if event.endswith("+"):
-            if request.get("additionConfirmed") is not True:
-                raise ValueError("Matching exposure and add risk not confirmed.")
-            add = "YES"
-        aurora = request.get("aurora")
-        if aurora == "yes":
+        if not fallback:
+            rank = 2
+    if fallback:
+        if kind != "defence":
+            if request.get("aurora") != "yes":
+                raise ValueError("Execution-TF AURORA alignment is required.")
             aurora = "YES"
-            is_option = False
-            entry, target, stop = [_price(request.get(k)) for k in ("entry", "target", "sl")]
-            with localcontext() as ctx:
-                ctx.prec = 80
-                if event.startswith("BUY"):
-                    risk, reward = entry - stop, target - entry
-                else:
-                    risk, reward = stop - entry, entry - target
-                if risk <= 0 or reward <= 0 or reward < risk:
-                    raise ValueError("Directional R:R gate has not passed.")
-                rr = float(reward / risk)
-            entry, target, stop = map(float, (entry, target, stop))
+        structural = "Structural zone SL" if kind == "defence" else "Execution-TF Renko AURORA SL"
+    elif kind == "trend":
+        if request.get("aurora") == "yes":
+            aurora, is_option = "YES", False
             structural = "Execution-TF Renko AURORA SL"
-        elif aurora == "no" and request.get("fpBias") == "yes":
+        elif request.get("aurora") == "no" and request.get("fpBias") == "yes":
             aurora, fp, rank = "NO", "YES", 2
             structural = "Manual protective exit plan"
         else:
             raise ValueError("AURORA/FP Bias route does not qualify.")
+    if not is_option:
+        entry, target, stop = [_price(request.get(k)) for k in ("entry", "target", "sl")]
+        with localcontext() as ctx:
+            ctx.prec = 80
+            risk, reward = (entry-stop, target-entry) if side == "PE" else (stop-entry, entry-target)
+            if risk <= 0 or reward <= 0 or reward < risk:
+                raise ValueError("Directional R:R gate has not passed.")
+            rr = float(reward / risk)
+        entry, target, stop = map(float, (entry, target, stop))
     if is_option:
         safer = scan["saferPE"] if side == "PE" else scan["saferCE"]
         spot = scan["spot"]
@@ -149,12 +154,12 @@ def _journal_row(scan, request):
             raise ValueError("Valid ODME safer boundary missing.")
         action = f"SELL {side} — Level {rank}"
     else:
-        action = "Cash / Futures LONG" if event.startswith("BUY") else "Cash / Futures SHORT"
+        action = "Cash / Futures LONG" if side == "PE" else "Cash / Futures SHORT"
     return [
         identifier, datetime.now(timezone.utc).isoformat(timespec="seconds"), scan["instrument"],
         event, action, thesis.strip(), scan["expiry"], scan["scanTime"], alert_type,
         grade, aurora, fp, add, rank, safer, structural, entry, target, stop, rr,
-        scan["up"], scan["down"], scan["spot"], "MANUAL THESIS / FILL UNVERIFIED",
+        scan["up"], scan["down"], scan["spot"] if scan["spot"] is not None else "", ("MANUAL THESIS / FILL UNVERIFIED / "+scan["mode"] if fallback else "MANUAL THESIS / FILL UNVERIFIED"),
         CHECKLIST_RULEBOOK_VERSION,
     ]
 
@@ -164,6 +169,9 @@ def _append_trade(row, store):
     if not hasattr(store, "sheet"):
         raise RuntimeError("Google Sheets storage is not configured.")
     with _WRITE_LOCK:
+        policy = store.sheet.worksheet("MANUAL_TRADING_RULES")
+        if policy.acell("K2").value != CHECKLIST_RULEBOOK_VERSION:
+            raise RuntimeError("Checklist version differs from current manual rulebook.")
         ws = store.sheet.worksheet(JOURNAL_TAB)
         if ws.row_values(1) != JOURNAL_COLUMNS:
             raise RuntimeError("Trade journal header does not match the expected schema.")
@@ -188,7 +196,7 @@ EVENTS = {
 
 def _new_state(seq=0):
     return {"step": "type", "history": [], "seq": seq, "type": "", "event": "",
-            "grade": "", "aurora": "", "fpBias": "", "additionConfirmed": False,
+            "grade": "", "aurora": "", "fpBias": "", "battlefield": False, "mode": "VERIFIED", "additionConfirmed": False,
             "entry": "", "target": "", "sl": "", "thesis": "", "request": None, "receipt": None}
 
 
@@ -221,6 +229,8 @@ def _back(state):
         state.update(event="", grade="")
     elif prev == "grade":
         state["grade"] = ""
+    elif prev == "battlefield":
+        state["battlefield"] = False
 
 
 def _gate(scan, event):
@@ -232,7 +242,10 @@ def _gate(scan, event):
     band = scan["down"] if side == "PE" else scan["up"]
     if band in {"HIGH", "ELEVATED"}:
         return False, f"{name} expansion {band} — adverse."
-    if not {scan["up"], scan["down"]} <= VALID_BANDS:
+    if scan.get("mode") in {"NO_OPTIONS", "ODME_UNAVAILABLE"}:
+        return True, ("No listed options — directional checklist only." if scan["mode"]=="NO_OPTIONS"
+                      else "ODME unavailable — directional checklist only; expansion not cleared.")
+    if scan.get("mode","VERIFIED") != "VERIFIED" or not {scan["up"], scan["down"]} <= VALID_BANDS:
         return False, "Both ODME expansion bands must be verified."
     return True, f"{name} expansion {band} — clear"
 
@@ -243,37 +256,44 @@ def _select(state, scan, field, value):
         _go(state, "event")
     elif field == "event" and value in EVENTS.get(state["type"], []):
         _clear_record(state)
-        state.update(event=value, grade="", aurora="", fpBias="", additionConfirmed=False,
-                     entry="", target="", sl="")
-        if not _gate(scan, value)[0]:
-            _go(state, "blocked")
-        elif RULES[value][2] == "defence":
-            _go(state, "grade")
-        elif RULES[value][2] == "run":
-            _go(state, "option")
-        else:
-            # Seed the intended entry from this exact verified ODME scan once.
-            # Subsequent price edits stay with the user; no new data request.
-            state["entry"] = _num_text(scan.get("spot"))
-            _go(state, "addition" if value.endswith("+") else "aurora")
+        state.update(event=value, grade="", aurora="", fpBias="", additionConfirmed=False, battlefield=False,
+                     mode=scan.get("mode","VERIFIED"), entry=_num_text(scan.get("spot")), target="", sl="")
+        _go(state, "battlefield" if _gate(scan,value)[0] else "blocked")
     elif field == "grade" and value in [*GRADES, "WEAK"]:
         _clear_record(state)
         state["grade"] = value
-        _go(state, "option")
+        if value not in GRADES:
+            _go(state,"grade-block")
+        else:
+            _go(state,"rr" if state["mode"] != "VERIFIED" else "option")
 
 
 def _answer(state, field, choice):
-    if field == "addition":
-        state["additionConfirmed"] = choice == "yes"
-        _go(state, "aurora" if choice == "yes" else "addition-block")
+    if field == "battlefield":
+        state["battlefield"] = choice == "yes"
+        if choice != "yes":
+            _go(state,"battlefield-block")
+            return
+        kind = RULES[state["event"]][2]
+        if kind == "defence":
+            _go(state,"grade")
+        elif kind == "run" and state["mode"] == "VERIFIED":
+            _go(state,"option")
+        else:
+            _go(state,"aurora")
     elif field == "aurora":
         _clear_record(state)
         state.update(aurora=choice, fpBias="")
-        _go(state, {"yes": "rr", "no": "fp"}.get(choice, "aurora-unknown"))
+        if choice == "yes":
+            _go(state,"rr")
+        elif choice == "no" and state["mode"] == "VERIFIED" and RULES[state["event"]][2]=="trend":
+            _go(state,"fp")
+        else:
+            _go(state,"aurora-unknown")
     elif field == "fp":
         _clear_record(state)
         state["fpBias"] = choice
-        _go(state, "option" if choice == "yes" else "fp-block")
+        _go(state,"option" if choice == "yes" else "fp-block")
 
 
 def _num_text(value):
@@ -293,7 +313,7 @@ def _rr_state(state):
         e, t, s = (_price(state[k]) for k in ("entry", "target", "sl"))
         with localcontext() as ctx:
             ctx.prec = 80
-            risk, reward = (e-s, t-e) if state["event"].startswith("BUY") else (s-e, e-t)
+            risk, reward = (e-s, t-e) if RULES[state["event"]][1]=="PE" else (s-e, e-t)
             if risk <= 0 or reward <= 0:
                 return False, "Invalid directional order of entry, target and SL."
             ratio = reward / risk
@@ -304,6 +324,8 @@ def _rr_state(state):
 
 def _option_plan(scan, state):
     rule = RULES[state["event"]]
+    if scan.get("mode","VERIFIED") != "VERIFIED" or not _gate(scan,state["event"])[0] or not state.get("battlefield"):
+        return None, "Options require verified ODME and correct battlefield."
     rank = GRADES.get(state["grade"]) if rule[2] == "defence" else 2
     if not rank:
         return None, "WEAK or unconfirmed hold does not qualify."
@@ -336,7 +358,7 @@ def _save_from_widget(scan, state, thesis_key, price_keys=()):
         state["request"] = {
             "recordId": str(uuid.uuid4()), "attempt": 0, "scanKey": scan["scanKey"],
             "event": state["event"], "grade": state["grade"], "aurora": state["aurora"],
-            "fpBias": state["fpBias"], "additionConfirmed": state["additionConfirmed"],
+            "fpBias": state["fpBias"], "additionConfirmed": state["additionConfirmed"], "battlefield": state["battlefield"],
             "entry": state["entry"], "target": state["target"], "sl": state["sl"],
             "thesis": thesis,
         }
@@ -403,7 +425,9 @@ def _render_native(scan):
 
     with st.container(border=True):
         st.subheader("Quick Trade Check")
-        st.caption(f"{scan['instrument']} · {scan['expiry']} · Scan {scan['scanTime']}")
+        st.caption(f"{scan['instrument']} · {scan['expiry'] or 'No option expiry'} · {scan['mode']} · Scan {scan['scanTime']}")
+        if scan.get("reason"):
+            st.caption(scan["reason"])
         if state["step"] != "type":
             left, right = st.columns(2)
             with left:
@@ -424,7 +448,7 @@ def _render_native(scan):
             if not ok:
                 no_trade(message)
                 return
-            st.success(message)
+            (st.success if scan.get("mode","VERIFIED")=="VERIFIED" else st.info)(message)
         if step == "type":
             selector("Alert type", "type", list(EVENTS))
             st.caption("Chart eligibility and existing exposure checked manually.")
@@ -432,19 +456,26 @@ def _render_native(scan):
             selector("Alert received", "event", EVENTS[state["type"]])
         elif step == "grade":
             selector("Hold Grade", "grade", [*GRADES, "WEAK"])
-        elif step == "addition":
-            st.markdown("**Matching position and add risk confirmed?**")
-            answer("Yes", "addition", "yes", True)
-            answer("No / Unsure", "addition", "no")
-        elif step == "addition-block":
-            no_trade("BUY+ / SELL+ requires matching actual exposure and independent add eligibility.")
+        elif step == "battlefield":
+            bullish = RULES[state["event"]][1]=="PE"
+            if state["event"].endswith("+"):
+                st.warning("Extension signal: avoid chasing; qualify this entry independently.")
+            st.markdown("**Correct battlefield side?**")
+            st.caption(("Lower half for LONG" if bullish else "Upper half for SHORT") +
+                       "; a verified single-sided map has no half restriction. Current chart and event must qualify.")
+            answer("Yes", "battlefield", "yes", True)
+            answer("No / Unsure", "battlefield", "no")
+        elif step == "battlefield-block":
+            no_trade("Wrong or unverified battlefield side.")
+        elif step == "grade-block":
+            no_trade("WEAK or unconfirmed hold does not qualify.")
         elif step == "aurora":
             st.markdown("**Renko AURORA aligned on execution TF?**")
             answer("Yes", "aurora", "yes", True)
             answer("No", "aurora", "no")
             answer("Not confirmed", "aurora", "unknown")
         elif step == "aurora-unknown":
-            no_trade("Verify AURORA on execution TF first.")
+            no_trade("Verified execution-TF AURORA alignment is required for this route.")
         elif step == "fp":
             st.markdown("**FP Bias aligned with the signal?**")
             answer("Yes", "fp", "yes", True)
@@ -453,7 +484,8 @@ def _render_native(scan):
             no_trade("FP Bias does not confirm the signal.")
         elif step == "rr":
             st.markdown("**Entry, target & SL**")
-            fields = [("entry", "Entry price"), ("target", "Opposing zone target"), ("sl", "AURORA SL")]
+            sl_label = "Structural zone SL" if scan.get("mode","VERIFIED")!="VERIFIED" and RULES[state["event"]][2]=="defence" else "AURORA SL"
+            fields = [("entry", "Entry price"), ("target", "Opposing zone target"), ("sl", sl_label)]
             price_keys = []
             for field, label in fields:
                 key = prefix+"_"+field
@@ -477,7 +509,7 @@ def _render_native(scan):
                 no_trade("R:R below 1.")
                 return
             (st.success if preferred else st.info)("Preferred R:R" if preferred else "R:R allowed")
-            st.markdown("**Cash / Futures LONG**" if state["event"].startswith("BUY") else "**Cash / Futures SHORT**")
+            st.markdown("**Cash / Futures LONG**" if RULES[state["event"]][1]=="PE" else "**Cash / Futures SHORT**")
             st.caption("Confirm suitable instrument, actual entry, costs, margin, exposure and risk.")
             journal(price_keys)
         elif step == "option":

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from odme_identity import strike_key, exact_key_map
 from datetime import datetime, timezone
 from typing import Any, Dict
 
@@ -77,11 +78,11 @@ def market_state_changed(candidate_row: Dict[str, Any], latest_row: Dict[str, An
     # object would falsely flag a weekend/holiday as changed simply because the
     # comparison anchor changed. Compare only the CURRENT structural levels.
     try:
-        cand_keys = json.loads(str(candidate_row.get("key_strikes_json") or "{}"))
+        cand_keys = exact_key_map(json.loads(str(candidate_row.get("key_strikes_json") or "{}")))
     except Exception:
         cand_keys = {}
     try:
-        latest_keys = json.loads(str(latest_row.get("key_strikes_json") or "{}"))
+        latest_keys = exact_key_map(json.loads(str(latest_row.get("key_strikes_json") or "{}")))
     except Exception:
         latest_keys = {}
 
@@ -92,7 +93,7 @@ def market_state_changed(candidate_row: Dict[str, Any], latest_row: Dict[str, An
     ]
     for level in current_levels:
         try:
-            key = str(int(round(float(level))))
+            key = strike_key(level)
         except Exception:
             continue
         if _canonical_json(cand_keys.get(key, {})) != _canonical_json(latest_keys.get(key, {})):

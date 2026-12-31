@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Tuple
 import numpy as np
 import pandas as pd
 
+from odme_identity import strike_key, exact_key_map
 from odme_expansion import expansion_view, adverse_expansion, expansion_known, expansion_text
 from odme_config import DEFAULT_RELEVANT_RANGE_PCT, RELEVANT_RANGE_PCT, is_valid_configured_strike
 
@@ -203,9 +204,9 @@ def classify_matrix(delta_oi: float, delta_premium: float) -> str:
 def _extract_prev_key_metrics(previous_summary: Dict[str, Any]) -> Dict[str, Any]:
     val = previous_summary.get("key_strikes", {}) if previous_summary else {}
     if isinstance(val, dict):
-        return val
+        return exact_key_map(val)
     try:
-        return json.loads(str(val))
+        return exact_key_map(json.loads(str(val)))
     except Exception:
         return {}
 
@@ -223,7 +224,7 @@ def _make_key_strikes(strikes: pd.DataFrame, spot: float, poc: float, val: float
         if row.empty:
             continue
         r = row.iloc[0]
-        out[str(int(round(level)))] = {
+        out[strike_key(level)] = {
             "strike": float(level),
             "ce_oi": _safe_float(r.get("ce_oi")), "pe_oi": _safe_float(r.get("pe_oi")),
             "ce_ltp": _safe_float(r.get("ce_ltp")), "pe_ltp": _safe_float(r.get("pe_ltp")),
@@ -540,7 +541,7 @@ def _add_level_to_keys(key_strikes: Dict[str, Dict[str, float]], strikes: pd.Dat
     if row.empty:
         return
     r = row.iloc[0]
-    key_strikes[str(int(round(level)))] = {
+    key_strikes[strike_key(level)] = {
         "strike": float(level),
         "ce_oi": _safe_float(r.get("ce_oi")), "pe_oi": _safe_float(r.get("pe_oi")),
         "ce_ltp": _safe_float(r.get("ce_ltp")), "pe_ltp": _safe_float(r.get("pe_ltp")),
