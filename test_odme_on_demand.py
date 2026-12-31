@@ -22,7 +22,7 @@ from odme_on_demand import (resolve_monthly, parse_nse, parse_mcx, anchor_from_r
     fetch_verified_live, prior_weekday, DataUnavailable, NoOptions)
 from odme_identity import strike_key, exact_key_map
 from odme_engine import analyze_odme
-from quick_trade_check import (_new_state,_select,_answer,_gate,_rr_state,_journal_row,_payload)
+from quick_trade_check import (_new_state,_select,_answer,_gate,_rr_state,_journal_row,_payload,manual_policy_gate,CHECKLIST_RULEBOOK_VERSION)
 
 NOW=datetime(2026,12,31,8,0,tzinfo=timezone.utc)
 DAY=date(2026,12,30)
@@ -141,6 +141,28 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(result[4],expected)
         bad=request(scan,"Demand Defence",grade="STRONG");bad["battlefield"]=False
         with self.assertRaises(ValueError):_journal_row(scan,bad)
+    def test_mcx_json_date_validation(self):
+        r=pd.DataFrame([{"Date":"01/07/2027","DateDisplay":"7 Jan 2027","InstrumentName":"OPTFUT",
+                         "Symbol":"TEST","ExpiryDate":"21JAN2027","OptionType":"CE","StrikePrice":100,
+                         "Close":2,"Volume":1,"VolumeInThousands":"1.000 KGS","OpenInterest":2}])
+        parsed=parse_mcx(r,date(2027,1,7))
+        self.assertEqual(parsed.iloc[0].oi,2000)
+        with self.assertRaises(DataUnavailable):parse_mcx(r,date(2027,7,1))
+        r.loc[0,"DateDisplay"]="1 Jul 2027"
+        with self.assertRaises(DataUnavailable):parse_mcx(r,date(2027,1,7))
+    def test_manual_policy_gate(self):
+        class MockPolicy:
+            def __init__(self,value):self.value=value
+            def get(self,range_name):
+                return [["Rule ID"]+[""]*9+["RULEBOOK_VERSION"],
+                        ["M_VERSION"]+[""]*9+[self.value]]
+        def store(value):
+            return types.SimpleNamespace(sheet=types.SimpleNamespace(worksheet=lambda name:MockPolicy(value)))
+        self.assertEqual(manual_policy_gate(store(CHECKLIST_RULEBOOK_VERSION)),(True,""))
+        ok,why=manual_policy_gate(store("MANUAL_TRADING_20261229_V2_DRAFT"))
+        self.assertFalse(ok);self.assertIn("MANUAL_TRADING_20261229_V2_DRAFT",why)
+        self.assertFalse(manual_policy_gate(store(None))[0])
+        self.assertFalse(manual_policy_gate(object())[0])
     def test_real_nse_report(self):
         path=os.getenv("ODME_NSE_FIXTURE")
         if not path:self.skipTest("Set ODME_NSE_FIXTURE for actual-file replay")
