@@ -5965,144 +5965,37 @@ def _on_demand_fallback(symbol, mode, reason):
 
 
 def _render_on_demand():
-    from odme_on_demand import (requested_instrument, scan_on_demand, NoOptions,
-        DataUnavailable, resolve_monthly, inspect_nse_upload, download_bhavcopy,
-        prior_weekday, IST, _archive_url)
+    """Directional checklist only: no ODME scan, Bhavcopy, or Angel request."""
+    import re
     from quick_trade_check import render_quick_trade_check
-    route = st.radio("ODME required?", ["Yes — NSE F&O", "No — directional only"],
-                     index=None,horizontal=True,key="odme_on_demand_route",
-                     on_change=lambda: st.session_state.pop("odme_directional_packet",None))
-    if route is None:
-        st.caption("MCX: use Saved instruments.")
+    raw=st.text_input("Instrument",placeholder="e.g. NIFTY, RELIANCE, BTCUSD",
+                      key="odme_on_demand_symbol")
+    name=raw.strip().upper()
+    if not name:
         return
-    raw = st.text_input("Instrument",placeholder="e.g. NIFTY, RELIANCE, BTCUSD",
-                        key="odme_on_demand_symbol")
-    exchange=symbol=""
-    if raw.strip():
-        try:
-            exchange,symbol=requested_instrument(raw)
-        except ValueError as exc:
-            st.error(str(exc))
-            return
-    if exchange=="MCX":
-        st.info("MCX uses Saved instruments.")
+    prefix,symbol=name.split(":",1) if ":" in name else ("",name)
+    if not re.fullmatch(r"[A-Z0-9&._-]{1,40}",symbol) or (prefix and not re.fullmatch(r"[A-Z0-9_-]{1,20}",prefix)):
+        st.error("Enter an exact instrument symbol, optionally exchange:symbol.")
         return
-    if route=="No — directional only":
-        if not symbol:
-            return
-        # User-declared branch, not a verified absence of listed options.
-        # It needs no exchange, Angel, master, or Bhavcopy calls.
-        packet=st.session_state.get("odme_directional_packet")
-        restart=st.button("Restart directional check",key="odme_directional_restart")
-        if restart or not isinstance(packet,dict) or packet.get("input")!=raw.strip().upper():
-            outcome=_on_demand_fallback(symbol,"ODME_NOT_REQUESTED","Non-ODME selected. Current chart and exposure must be checked manually.")
-            packet={"input":raw.strip().upper(),"outcome":outcome}
-            st.session_state["odme_directional_packet"]=packet
-        if _quick_check_release_gate(require_no_scan=True):
-            render_quick_trade_check(symbol,"",packet["outcome"],source="on_demand_directional")
-        return
-
-    day=prior_weekday(datetime.now(IST).date())
-    # Date-specific public link, with a simple earlier date selection for
-    # holidays/missing publication. No browser scraping or bulk historical requests.
-    st.caption("NSE F&O only. MCX: use Saved instruments.")
-    with st.expander("NSE Bhavcopy — optional daily upload",expanded=True):
-        st.caption(f"Expected comparison report: {day:%d %b %Y}. Automatic NSE retrieval is tried if no current report is uploaded.")
-        selected_day=st.date_input("Download date",value=day,max_value=day,key="odme_nse_download_date_"+day.isoformat())
-        st.link_button(f"Download NSE Bhavcopy — {selected_day:%d %b %Y}",_archive_url("NFO",selected_day),use_container_width=True)
-        upload=st.file_uploader("Select NSE Bhavcopy CSV or ZIP",type=["csv","zip"],key="odme_nse_bhavcopy")
-        if st.button("Validate & use NSE Bhavcopy",key="odme_nse_apply",disabled=upload is None,use_container_width=True):
-            try:
-                actual,report=inspect_nse_upload(upload.getvalue(),day)
-                previous=st.session_state.get("odme_nse_report")
-                if not isinstance(previous,dict) or actual>=previous["date"]:
-                    st.session_state["odme_nse_report"]={"date":actual,"report":report,"filename":upload.name}
-                    st.session_state["odme_on_demand_packet"]=None
-                    st.success(f"NSE Bhavcopy accepted: {actual:%d %b %Y} · {len(report):,} contracts. Reused for all NSE instruments in this browser session.")
-                else:
-                    st.info("A newer validated NSE file is already loaded; kept the newer report.")
-            except DataUnavailable as exc:
-                st.error("Upload rejected — "+str(exc))
-            except Exception:
-                st.error("Upload could not be read. Select the downloaded CSV or ZIP and retry.")
-        cached=st.session_state.get("odme_nse_report")
-        if isinstance(cached,dict):
-            if cached["date"]==day:
-                st.success(f"Ready: {cached['date']:%d %b %Y} · {cached['report'].attrs.get('anchor_source','NSE report')}")
-            elif cached["date"]<day:
-                st.warning(f"Loaded: {cached['date']:%d %b %Y} (older report). Directional only unless a current report is obtained automatically.")
-            else:
-                st.warning("Loaded report date is newer than the required session; it will not be used.")
-        st.caption("Files are retained in this browser session only. Contract/expiry checks and Angel freshness still apply at Scan now.")
-
-    if st.button("Scan now", key="odme_on_demand_scan",type="primary",use_container_width=True,disabled=not bool(symbol)):
-        st.session_state["odme_on_demand_packet"]=None
-        with st.spinner("Checking NSE monthly contract and live Angel data..."):
-            try:
-                master=AngelConnector.load_instrument_master()
-                contracts=resolve_monthly(master,raw)
-                if contracts.exchange!="NFO":
-                    st.info("MCX uses Saved instruments.")
-                    return
-                angel=AngelConnector(load_angel_credentials())
-                angel.login_automatic()
-                def load_report(ex,required):
-                    if ex!="NFO":raise DataUnavailable("MCX uses Saved instruments.")
-                    saved=st.session_state.get("odme_nse_report")
-                    if isinstance(saved,dict) and saved["date"]==required:
-                        return saved["report"]
-                    try:
-                        return download_bhavcopy(ex,required)
-                    except DataUnavailable:
-                        if isinstance(saved,dict) and saved["date"]<required:
-                            raise DataUnavailable(f"Loaded NSE report {saved['date']:%d %b %Y} is older than {required:%d %b %Y}; directional only.")
-                        raise
-                outcome=scan_on_demand(raw,angel,master,report_loader=load_report)
-                if outcome["odme_status"]!="VERIFIED":
-                    outcome["odme_reason"]="Independent expansion comparison unavailable. No option selling route."
-            except NoOptions as exc:
-                outcome=_on_demand_fallback(symbol,"NO_OPTIONS",str(exc))
-            except DataUnavailable as exc:
-                outcome=_on_demand_fallback(symbol,"ODME_UNAVAILABLE",str(exc))
-            except (AngelDataError,AngelSessionError):
-                outcome=_on_demand_fallback(symbol,"ODME_UNAVAILABLE","Angel quote/session integrity could not be verified.")
-            except Exception as exc:
-                outcome=_on_demand_fallback(symbol,"ODME_UNAVAILABLE","ODME data retrieval failed ("+type(exc).__name__+").")
-            st.session_state["odme_on_demand_packet"]={"input":raw.strip().upper(),"outcome":outcome}
-    packet=st.session_state.get("odme_on_demand_packet")
-    if not isinstance(packet,dict) or packet.get("input")!=raw.strip().upper():
-        return
-    outcome=packet["outcome"]
-    meta=outcome["meta"]
-    symbol,expiry=meta["instrument"],meta.get("expiry","")
-    if outcome.get("odme_status")=="VERIFIED":
-        _render_odme_scan_summary(symbol,expiry,outcome,quick_source="on_demand")
-    else:
-        st.warning(outcome["odme_status"].replace("_"," ")+" — "+outcome.get("odme_reason",""))
-        if outcome.get("contracts"):
-            bands=expansion_view(outcome["result"].get("assessment"))
-            prior=_on_demand_fallback(symbol,"ODME_UNAVAILABLE","")["result"]["assessment"]
-            if any(bands[k]=="UNKNOWN" and prior[k] in {"HIGH","ELEVATED"} for k in bands):
-                for k in bands:
-                    if bands[k]=="UNKNOWN" and prior[k] in {"HIGH","ELEVATED"}:
-                        assessment=outcome["result"].get("assessment")
-                        if not isinstance(assessment,dict):
-                            outcome["result"]["assessment"]={}
-                        outcome["result"]["assessment"][k]=prior[k]
-                st.caption("Recent adverse observation retained as a veto for an unknown current band.")
-            _remember_odme_adverse(symbol,outcome)
-            st.caption(f"Anchor {meta.get('anchor_date')} · Future {meta.get('future_symbol')} · Contracts {outcome['contracts']}")
-        if not _quick_check_release_gate():
-            return
-        render_quick_trade_check(symbol,expiry,outcome,source="on_demand")
+    # Select On-demand = explicit directional-only route, not a verified absence
+    # of options. Existing known adverse expansion remains a veto.
+    packet=st.session_state.get("odme_directional_packet")
+    restart=st.button("Restart directional check",key="odme_directional_restart")
+    if restart or not isinstance(packet,dict) or packet.get("input")!=name:
+        outcome=_on_demand_fallback(symbol,"ODME_NOT_REQUESTED","Current chart and exposure must be checked manually.")
+        packet={"input":name,"outcome":outcome}
+        st.session_state["odme_directional_packet"]=packet
+    if _quick_check_release_gate(require_no_scan=True):
+        render_quick_trade_check(symbol,"",packet["outcome"],source="on_demand_directional")
 
 
 def render_public_odme() -> None:
-    """Universal manual scan by default; established configured workflow remains available."""
+    """On-demand directional checklist or the established saved ODME workflow."""
     st.subheader("ODME")
-    mode=st.radio("Scan method",["On-demand — any instrument","Saved instruments"],
-                  horizontal=True,key="odme_scan_method",label_visibility="collapsed")
-    if mode=="On-demand — any instrument":
+    mode=st.radio("Mode",["On-demand","Saved instruments"],
+                  horizontal=True,key="odme_scan_method",label_visibility="collapsed",
+                  on_change=lambda:st.session_state.pop("odme_directional_packet",None))
+    if mode=="On-demand":
         _render_on_demand()
     else:
         _render_saved_odme()
