@@ -5830,16 +5830,20 @@ def _batch_instrument_summary(instrument: str, expiry: str, outcome: Dict[str, A
             read_bits.append(clean_premium)
     read_text = " ".join(read_bits).strip()
 
+    def level(value):
+        n = _sb_num(value)
+        return f"{n:,.8f}".rstrip("0").rstrip(".") if n is not None else "NA"
+
     lines = [
         f"{instrument} | {expiry} — {result.get('tilt', 'NA')}",
         "",
         (
             f"Market: {_fmt_num(outcome.get('future_ltp') or result.get('spot'), 2)}"
-            f" | POC {_fmt_num(poc, 0)} {poc_arrow}"
+            f" | POC {level(poc)} {poc_arrow}"
             f" | Expansion: {expansion}"
         ),
-        f"CE: Wall {_fmt_num(ce_wall, 0)} {ce_arrow} | Safer {_fmt_num(safer_ce, 0)}",
-        f"PE: Wall {_fmt_num(pe_wall, 0)} {pe_arrow} | Safer {_fmt_num(safer_pe, 0)}",
+        f"CE: Wall {level(ce_wall)} {ce_arrow} | Safer {level(safer_ce)}",
+        f"PE: Wall {level(pe_wall)} {pe_arrow} | Safer {level(safer_pe)}",
         f"Path: Up {up_path.get('path', 'NA')} | Down {dn_path.get('path', 'NA')}",
     ]
     if read_text:
@@ -5874,7 +5878,11 @@ def _render_odme_scan_summary(instrument: str, expiry: str, outcome: Dict[str, A
     if not _odme_summary_verified(instrument, expiry, outcome):
         st.warning("ODME summary unavailable: complete same-scan option and futures data not verified. Scan again when data is available.")
         return
-    if outcome.get("saved") is False:
+    if outcome.get("on_demand"):
+        st.caption("On-demand: no instrument setting or ODME snapshot written.")
+        st.caption(f"Anchor: {meta.get('anchor_date')} ({meta.get('anchor_source','exchange')}) · Future: {meta.get('future_symbol')} · Feed: {meta.get('feed_time')}")
+        st.caption(f"Contracts: {outcome.get('contracts')} · Usable OI: {outcome.get('usable')} · Unfetched: 0")
+    elif outcome.get("saved") is False:
         st.caption("Market state unchanged; existing snapshot retained.")
     else:
         st.caption("ODME snapshot saved to Google Sheets.")
@@ -5891,15 +5899,144 @@ def _render_odme_scan_summary(instrument: str, expiry: str, outcome: Dict[str, A
     # Manual checklist reuses this exact verified scan. All checklist interaction
     # stays inside a browser-local iframe; no Streamlit widget reruns or data calls.
     try:
-        from quick_trade_check import render_quick_trade_check
+        from quick_trade_check import render_quick_trade_check, CHECKLIST_RULEBOOK_VERSION
+        _remember_odme_adverse(instrument, outcome)
+        if get_store().sheet.worksheet("MANUAL_TRADING_RULES").acell("K2").value != CHECKLIST_RULEBOOK_VERSION:
+            st.caption("Quick Trade Check unavailable: current manual rulebook version differs from the release.")
+            return
         render_quick_trade_check(instrument, expiry, outcome, source=quick_source)
     except Exception:
         st.caption("Quick Trade Check unavailable; use the manual rulebook.")
 
 
+def _remember_odme_adverse(instrument, outcome):
+    """A recent verified adverse observation cannot be evaded by failing a rescan."""
+    from datetime import datetime, timezone
+    result = outcome.get("result") or {}
+    bands = expansion_view(result.get("assessment"))
+    if any(bands[k] in {"ELEVATED","HIGH"} for k in ("upside_expansion_band","downside_expansion_band")):
+        state = st.session_state.setdefault("odme_recent_adverse", {})
+        if not expansion_known(result.get("assessment")):
+            prior=_on_demand_fallback(instrument.upper(),"ODME_UNAVAILABLE","")["result"]["assessment"]
+            for key in bands:
+                if bands[key]=="UNKNOWN" and prior[key] in {"HIGH","ELEVATED"}:
+                    bands[key]=prior[key]
+        state[instrument.upper()] = {"ts":(outcome.get("meta") or {}).get("ts"),"bands":bands}
+    elif expansion_known(result.get("assessment")):
+        st.session_state.setdefault("odme_recent_adverse", {}).pop(instrument.upper(),None)
+
+
+def _on_demand_fallback(symbol, mode, reason):
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    # Conservative: keep only material observations from the last hour. Never
+    # portray historical LOW/WATCH as current clearance.
+    bands = {"upside_expansion_band":"UNKNOWN","downside_expansion_band":"UNKNOWN"}
+    prior = st.session_state.get("odme_recent_adverse",{}).get(symbol,{})
+    try:
+        age=(now-datetime.fromisoformat(prior["ts"].replace("Z","+00:00"))).total_seconds()
+        if 0<=age<=REFRESH_INTERVAL_SECONDS:
+            for k in bands:
+                if prior["bands"][k] in {"HIGH","ELEVATED"}:
+                    bands[k]=prior["bands"][k]
+            if any(b in {"HIGH","ELEVATED"} for b in bands.values()):
+                reason += " Recent adverse ODME observation retained as a veto pending fresh verification."
+    except (KeyError,TypeError,ValueError):
+        pass
+    return {"result":{"assessment":bands},"meta":{"instrument":symbol,"expiry":"","ts":now.isoformat(),
+            "snapshot_id":"fallback:"+now.isoformat()},"on_demand":True,"odme_status":mode,
+            "odme_reason":reason,"saved":False}
+
+
+def _render_on_demand():
+    from odme_on_demand import (requested_instrument, scan_on_demand, NoOptions,
+                                DataUnavailable, resolve_monthly, uploaded_bhavcopy)
+    from quick_trade_check import render_quick_trade_check, CHECKLIST_RULEBOOK_VERSION
+    raw = st.text_input("Instrument",placeholder="e.g. NIFTY, RELIANCE, NATURALGAS, BTCUSD",
+                        key="odme_on_demand_symbol")
+    with st.expander("Bhavcopy recovery (optional)",expanded=False):
+        upload=st.file_uploader("Official previous-session Bhavcopy CSV or ZIP",type=["csv","zip"],
+                                key="odme_on_demand_bhavcopy")
+        st.caption("Normally fetched automatically. If the exchange download is blocked, provide the exact expected report. Date, schema and contract match are still mandatory.")
+    if st.button("Scan now", key="odme_on_demand_scan",type="primary",use_container_width=True,disabled=not bool(raw.strip())):
+        st.session_state["odme_on_demand_packet"]=None
+        try:
+            exchange,symbol=requested_instrument(raw)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        # Market data can be verified on a preview even before the version is
+        # activated. The qualification checklist itself is gated at render.
+        with st.spinner("Discovering monthly contract and verifying exchange anchor + Angel quotes..."):
+            try:
+                # Run discovery before login when possible; no options never requires Angel quotes.
+                master=AngelConnector.load_instrument_master()
+                resolve_monthly(master,raw)
+                angel=AngelConnector(load_angel_credentials())
+                angel.login_automatic()
+                if upload is not None:
+                    outcome=scan_on_demand(raw,angel,master,report_loader=lambda ex,day:uploaded_bhavcopy(upload.getvalue(),ex,day))
+                    outcome["meta"]["anchor_source"]="User-uploaded Bhavcopy (validated)"
+                else:
+                    outcome=scan_on_demand(raw,angel,master)
+                    outcome["meta"]["anchor_source"]="Automatic official exchange Bhavcopy"
+                if outcome["odme_status"]!="VERIFIED":
+                    outcome["odme_reason"]="Independent expansion comparison unavailable. No option selling route."
+            except NoOptions as exc:
+                outcome=_on_demand_fallback(symbol,"NO_OPTIONS",str(exc))
+            except DataUnavailable as exc:
+                outcome=_on_demand_fallback(symbol,"ODME_UNAVAILABLE",str(exc))
+            except (AngelDataError,AngelSessionError):
+                outcome=_on_demand_fallback(symbol,"ODME_UNAVAILABLE","Angel quote/session integrity could not be verified.")
+            except Exception as exc:
+                outcome=_on_demand_fallback(symbol,"ODME_UNAVAILABLE","ODME data retrieval failed ("+type(exc).__name__+").")
+            st.session_state["odme_on_demand_packet"]={"input":raw.strip().upper(),"outcome":outcome}
+    packet=st.session_state.get("odme_on_demand_packet")
+    if not isinstance(packet,dict) or packet.get("input")!=raw.strip().upper():
+        return
+    outcome=packet["outcome"]
+    meta=outcome["meta"]
+    symbol,expiry=meta["instrument"],meta.get("expiry","")
+    if outcome.get("odme_status")=="VERIFIED":
+        _render_odme_scan_summary(symbol,expiry,outcome,quick_source="on_demand")
+    else:
+        st.warning(outcome["odme_status"].replace("_"," ")+" — "+outcome.get("odme_reason",""))
+        if outcome.get("contracts"):
+            bands=expansion_view(outcome["result"].get("assessment"))
+            prior=_on_demand_fallback(symbol,"ODME_UNAVAILABLE","")["result"]["assessment"]
+            if any(bands[k]=="UNKNOWN" and prior[k] in {"HIGH","ELEVATED"} for k in bands):
+                for k in bands:
+                    if bands[k]=="UNKNOWN" and prior[k] in {"HIGH","ELEVATED"}:
+                        assessment=outcome["result"].get("assessment")
+                        if not isinstance(assessment,dict):
+                            outcome["result"]["assessment"]={}
+                        outcome["result"]["assessment"][k]=prior[k]
+                st.caption("Recent adverse observation retained as a veto for an unknown current band.")
+            _remember_odme_adverse(symbol,outcome)
+            st.caption(f"Anchor {meta.get('anchor_date')} · Future {meta.get('future_symbol')} · Contracts {outcome['contracts']}")
+        try:
+            if get_store().sheet.worksheet("MANUAL_TRADING_RULES").acell("K2").value != CHECKLIST_RULEBOOK_VERSION:
+                st.caption("Quick Trade Check unavailable: current manual rulebook version differs from this release.")
+                return
+        except Exception:
+            st.caption("Current manual rulebook could not be verified. Checklist unavailable.")
+            return
+        render_quick_trade_check(symbol,expiry,outcome,source="on_demand")
+
+
 def render_public_odme() -> None:
-    """Public read-only scan controls; automatic Angel login is NOT an admin login."""
+    """Universal manual scan by default; established configured workflow remains available."""
     st.subheader("ODME")
+    mode=st.radio("Scan method",["On-demand — any instrument","Saved instruments"],
+                  horizontal=True,key="odme_scan_method",label_visibility="collapsed")
+    if mode=="On-demand — any instrument":
+        _render_on_demand()
+    else:
+        _render_saved_odme()
+
+
+def _render_saved_odme() -> None:
+    """Public read-only scan controls; automatic Angel login is NOT an admin login."""
     try:
         store = get_store()
         settings = store.list_instrument_settings(active_only=True)
