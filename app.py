@@ -5899,14 +5899,30 @@ def _render_odme_scan_summary(instrument: str, expiry: str, outcome: Dict[str, A
     # Manual checklist reuses this exact verified scan. All checklist interaction
     # stays inside a browser-local iframe; no Streamlit widget reruns or data calls.
     try:
-        from quick_trade_check import render_quick_trade_check, CHECKLIST_RULEBOOK_VERSION
         _remember_odme_adverse(instrument, outcome)
-        if get_store().sheet.worksheet("MANUAL_TRADING_RULES").acell("K2").value != CHECKLIST_RULEBOOK_VERSION:
-            st.caption("Quick Trade Check unavailable: current manual rulebook version differs from the release.")
+        if not _quick_check_release_gate():
             return
+        from quick_trade_check import render_quick_trade_check
         render_quick_trade_check(instrument, expiry, outcome, source=quick_source)
     except Exception:
         st.caption("Quick Trade Check unavailable; use the manual rulebook.")
+
+
+def _quick_check_release_gate():
+    # Streamlit may rerun app.py before imported modules restart after deploy.
+    # Fail closed with a precise reason rather than allowing a stale module.
+    import quick_trade_check as quick
+    expected="MANUAL_TRADING_20270101_V3_DRAFT"
+    if getattr(quick,"CHECKLIST_RULEBOOK_VERSION",None)!=expected or not hasattr(quick,"manual_policy_gate"):
+        st.caption("Quick Trade Check unavailable: app modules are not synchronized with V3. Restart the Streamlit app.")
+        return False
+    try:
+        valid,reason=quick.manual_policy_gate(get_store())
+    except Exception:
+        valid,reason=False,"Current manual rulebook could not be read."
+    if not valid:
+        st.caption("Quick Trade Check unavailable: "+reason)
+    return valid
 
 
 def _remember_odme_adverse(instrument, outcome):
@@ -5951,7 +5967,7 @@ def _on_demand_fallback(symbol, mode, reason):
 def _render_on_demand():
     from odme_on_demand import (requested_instrument, scan_on_demand, NoOptions,
                                 DataUnavailable, resolve_monthly, uploaded_bhavcopy)
-    from quick_trade_check import render_quick_trade_check, CHECKLIST_RULEBOOK_VERSION
+    from quick_trade_check import render_quick_trade_check
     raw = st.text_input("Instrument",placeholder="e.g. NIFTY, RELIANCE, NATURALGAS, BTCUSD",
                         key="odme_on_demand_symbol")
     with st.expander("Bhavcopy recovery (optional)",expanded=False):
@@ -6014,12 +6030,7 @@ def _render_on_demand():
                 st.caption("Recent adverse observation retained as a veto for an unknown current band.")
             _remember_odme_adverse(symbol,outcome)
             st.caption(f"Anchor {meta.get('anchor_date')} · Future {meta.get('future_symbol')} · Contracts {outcome['contracts']}")
-        try:
-            if get_store().sheet.worksheet("MANUAL_TRADING_RULES").acell("K2").value != CHECKLIST_RULEBOOK_VERSION:
-                st.caption("Quick Trade Check unavailable: current manual rulebook version differs from this release.")
-                return
-        except Exception:
-            st.caption("Current manual rulebook could not be verified. Checklist unavailable.")
+        if not _quick_check_release_gate():
             return
         render_quick_trade_check(symbol,expiry,outcome,source="on_demand")
 
